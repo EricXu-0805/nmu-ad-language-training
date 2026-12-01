@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:2c1b587b-ca05-b960-e153-d9ba31d66dc1",
+  "serialNumber": "urn:uuid:8849cc3d-3293-ecc2-87a2-5a5ecb180f62",
   "version": 1,
   "metadata": {
     "component": {
@@ -1563,9 +1563,9 @@
     {
       "type": "library",
       "name": "react-router-dom",
-      "version": "7.18.4",
-      "purl": "pkg:npm/react-router-dom@7.18.4",
-      "bom-ref": "pkg:npm/react-router-dom@7.18.4",
+      "version": "7.18.5",
+      "purl": "pkg:npm/react-router-dom@7.18.5",
+      "bom-ref": "pkg:npm/react-router-dom@7.18.5",
       "scope": "required",
       "properties": [
         {
@@ -1574,20 +1574,20 @@
         },
         {
           "name": "nmu:npm:integrity",
-          "value": "sha512-yrfmJHIpDG7taCpqKjT1G5B6q3O2K+RN8/fgNf0lTjCwiPbQ0ei6vXX9ZjQR+7ld8Tr7Z5xmyMnZ8YJrphWQUw=="
+          "value": "sha512-9HcfDMU6JJ/fp6gJZYGwNE6RknVGS4kBjH1HkNw959mCJi70TVwdipQWv2FEol9uGpi+SZTFtVpJPtEQfayeOw=="
         },
         {
           "name": "nmu:npm:resolved",
-          "value": "https://registry.npmjs.org/react-router-dom/-/react-router-dom-7.18.4.tgz"
+          "value": "https://registry.npmjs.org/react-router-dom/-/react-router-dom-7.18.5.tgz"
         }
       ]
     },
     {
       "type": "library",
       "name": "react-router",
-      "version": "7.18.4",
-      "purl": "pkg:npm/react-router@7.18.4",
-      "bom-ref": "pkg:npm/react-router@7.18.4",
+      "version": "7.18.5",
+      "purl": "pkg:npm/react-router@7.18.5",
+      "bom-ref": "pkg:npm/react-router@7.18.5",
       "scope": "required",
       "properties": [
         {
@@ -1596,11 +1596,11 @@
         },
         {
           "name": "nmu:npm:integrity",
-          "value": "sha512-PUPQcMhMGRAslLcvtlPz/kmzBEWPhLdgLFrL7pLNepBL6dX0lWj4WD2cUYVgYCuT3jxvghYFg81cDTj44DhetQ=="
+          "value": "sha512-dTgvcXDOrLPrlLHrcZAqWveiK1hMSqN+rGAJzegP8HtmNkfRxOoshGWBNX3ZJ0cZjOHkRdlUJtaIhZMLLyGyPw=="
         },
         {
           "name": "nmu:npm:resolved",
-          "value": "https://registry.npmjs.org/react-router/-/react-router-7.18.4.tgz"
+          "value": "https://registry.npmjs.org/react-router/-/react-router-7.18.5.tgz"
         }
       ]
     },
@@ -1673,9 +1673,9 @@
     {
       "type": "library",
       "name": "set-cookie-parser",
-      "version": "2.7.2",
-      "purl": "pkg:npm/set-cookie-parser@2.7.2",
-      "bom-ref": "pkg:npm/set-cookie-parser@2.7.2",
+      "version": "2.7.3",
+      "purl": "pkg:npm/set-cookie-parser@2.7.3",
+      "bom-ref": "pkg:npm/set-cookie-parser@2.7.3",
       "scope": "required",
       "properties": [
         {
@@ -1684,11 +1684,11 @@
         },
         {
           "name": "nmu:npm:integrity",
-          "value": "sha512-oeM1lpU/UvhTxw+g3cIfxXHyJRc/uidd3yK1P242gzHds0udQBYzs3y8j4gCCW+ZJ7ad0yctld8RYO+bdurlvw=="
+          "value": "sha512-irZHtTqurLna57KQG/s+fzOwv/J6XSH4cs8M/vsrY3uCaQ3S6+QJguAH0WdN47SXlk82voMZ4naWMQf8fdEoIg=="
         },
         {
           "name": "nmu:npm:resolved",
-          "value": "https://registry.npmjs.org/set-cookie-parser/-/set-cookie-parser-2.7.2.tgz"
+          "value": "https://registry.npmjs.org/set-cookie-parser/-/set-cookie-parser-2.7.3.tgz"
         }
       ]
     },
