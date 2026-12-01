@@ -156,9 +156,11 @@ function harness({ online = true, paired = true } = {}) {
   };
 }
 
-test("4.5 秒有效应答：4 秒仍停媒体，保留同一请求直到恢复，不陷入每 4 秒重试", async () => {
+test("10.5 秒有效应答：10 秒停媒体，保留同一请求直到恢复，不陷入每 10 秒重试", async () => {
   const h = harness();
-  await h.advance(4000);
+  await h.advance(9999);
+  assert.equal(h.state.connection, "connecting");
+  await h.advance(1);
   assert.equal(h.state.connection, "reconnecting");
   assert.equal(h.requests.length, 1, "slow requests remain single flight");
   assert.equal(h.requests[0].signal.aborted, false, "the safety stop must not cancel a recoverable response");
@@ -172,18 +174,18 @@ test("4.5 秒有效应答：4 秒仍停媒体，保留同一请求直到恢复�
   h.unmount();
 });
 
-test("已连接的场次仍在下一拍超过 4 秒时停媒体，8 秒应答可恢复原场次", async () => {
+test("已连接的场次仍在下一拍超过 10 秒时停媒体，11 秒应答可恢复原场次", async () => {
   const h = harness();
   h.requests[0].respond(snapshot());
   await settle();
   await h.advance(800);
-  await h.advance(3999);
+  await h.advance(9999);
   assert.equal(h.state.connection, "connected");
   await h.advance(1);
   assert.equal(h.state.connection, "reconnecting");
   assert.equal(h.state.session?.sessionId, "S1");
   assert.equal(h.requests.length, 2);
-  await h.advance(4000);
+  await h.advance(1000);
   h.requests[1].respond(snapshot(2));
   await settle();
   assert.equal(h.state.connection, "connected");
@@ -191,11 +193,26 @@ test("已连接的场次仍在下一拍超过 4 秒时停媒体，8 秒应答可
   h.unmount();
 });
 
-test("响应头已到但正文慢：同样在 4 秒停媒体，正文完整后才恢复", async () => {
+test("院内读长句时单次轮询慢 6.5 秒：不判掉线、不停媒体（2026-12-01 现场）", async () => {
+  const h = harness();
+  h.requests[0].respond(snapshot());
+  await settle();
+  await h.advance(800);
+  await h.advance(6500);
+  assert.equal(h.state.connection, "connected");
+  assert.equal(h.requests.length, 2);
+  h.requests[1].respond(snapshot(2));
+  await settle();
+  assert.equal(h.state.connection, "connected");
+  assert.equal(h.state.cursor?.itemIdx, 1);
+  h.unmount();
+});
+
+test("响应头已到但正文慢：同样在 10 秒停媒体，正文完整后才恢复", async () => {
   const h = harness();
   const body = h.requests[0].headersThenBody();
   await settle();
-  await h.advance(4000);
+  await h.advance(10000);
   assert.equal(h.state.connection, "reconnecting");
   assert.equal(h.requests[0].signal.aborted, false);
   await h.advance(500);
@@ -317,7 +334,7 @@ test("凭据轮换立即清空旧场次，只接受新凭据的快照；旧定�
   assert.equal(h.requests[2].headers["X-Device-Capability"], "cap-two");
   h.requests[2].respond(snapshot(1, "S2"));
   await settle();
-  await h.advance(4000);
+  await h.advance(10000);
   assert.equal(h.state.connection, "connected", "the cancelled old poll's stale timer is cleared");
   assert.equal(h.state.session?.sessionId, "S2");
   h.unmount();
