@@ -10,6 +10,29 @@
 > `docs/handover/七道门现状表.md`。
 
 
+## 2026-12-01 09:02 UTC 上线 `77b51f2`（老人端重连后录音时不显示「正在听您说」；react-router 7.18.5）
+
+- 起因：12-01 北京 14:1x–14:2x 钱凯现场。老人端是一台 Windows 笔记本，页面开在微信内置浏览器里。录音时屏上一直是「正在准备麦克风」，「说完了」按钮不出现，开口打断后停在「朗读已停止，看到「正在听您说」后从头回答」；现场说是「网络断了又连上」之后出现，暂停再继续就好。服务器侧录音全部正常：14:11–14:24 收到 21 段。
+- 根因：连接一闪（单次 `/live/state` 超过 4 s，或一次 `offline` 事件）时，自动带练 runner 在同一 owner 代际下重建录音执行器，`captureGeneration` 跟着执行器从 1 重新数。上一条录音留在 `localCapturePhase` 里的 `persisting {G, N}` 因此比新捕获「新」，之后 N−1 条录音的 `listening`、`persisting` 全被 `captureIdentityIsNewer` 当成迟到事件丢掉。暂停再继续会重探、换 owner 代际，所以能好。
+- 证据：06:13:02、06:18:27、06:19:46、06:21:33 UTC，老人端 `/live/state` 四次停 5.6–7.3 s，每次都赶上一句长朗读 WAV 在下载，同一句 `POST .../tts` 取了两遍。06:18:44 之后到 06:22:32 暂停前，9 条录音没有一次 `stop_reason=user_done`（「说完了」只在显示「正在听您说」时渲染）；06:22:50 继续后的下一条就是 `user_done`。本机真 Chrome 对照：main 上用 offline 和 5 s 卡顿两种触发，之后两条录音都显示「正在准备麦克风」、没有按钮；修复版三条都显示「正在听您说」。
+- 实际发布 `77b51f2501c7884c1857b2af358e5f82cf18a803`（[PR #66](https://github.com/EricXu-0805/nmu-ad-language-training/pull/66) + [PR #65](https://github.com/EricXu-0805/nmu-ad-language-training/pull/65)，同 SHA 快进 main），前版 `d2ca3f1`。PR CI 五项全过；网页与产物来自 main/push CI `46601573208`（image、supply-chain 成功）。只换网页目录，`app/` 零改动，不停 nmu（MainPID 142074、`NRestarts=0` 不变），不迁移（库头仍 `a7c3e9d2b641`），两床开关不变。
+- 发布工具：PM 目录 303，即 298 那套，基线改为 `d2ca3f1`，没有受管的非网页文件；未收尾检查改为 298/299/303（295 的回执已被 298、299 两次记录接替）。维护约 1 分钟，box A 经自己的公网地址、Mac 经真实 DNS 两路各核 32 项，两个入口逐字节对上 CI 网页。部署树 891 个源码文件、25 个网页文件；快照 `20261201-090135`；回执 `/opt/nmu/release-303-20261201-090039/final-release.json`；部署索引 SHA `4402d2fd38ba53843a1d8d16df0c8e38af9f7bd81405381b4bf766853e450157`；网页清单 `6263159f025c7149cb6af4e16f305f79f41b6e88d5fccf39b65d0c23c05f867a`。
+- 内容：
+  - 捕获代际由 hook 顶层计数，经执行器新可选项 `nextCaptureGeneration` 注入，跨 runner 重启接着数；被前台闸拒绝的开麦照旧不占编号。
+  - `react-router-dom` 7.18.4 → 7.18.5，连带 `set-cookie-parser` 2.7.3，SBOM 重生成。GHSA-2rq8-3rm6-2w8f、GHSA-qhgm-jj2j-75wj 当天进 OSV，CI 供应链门因此红；两条只影响 Framework/RSC 模式，本项目走不到，修复版 10-27 已发布，直接升，不写豁免。
+- 测试：前端 1915 + 83 过；新增执行器跨实例编号、行为级回归（同 owner 先录 3 条、重启再录 4 条，修前第 4、5 条丢 listening）和源码锚点。两路独立复核都给 ship。
+- 没做的：
+  - 连接一闪本身仍会拆 runner，该句朗读重取，多等约 8 s；这一闪若落在已开播或已开麦之后，整段停下等工作人员（复核 important，修复前就有）。
+  - [PR #67](https://github.com/EricXu-0805/nmu-ad-language-training/pull/67)（stale 4 → 10 s）转草稿、未合：人工带练和第 1 周录音器靠这条线在链路静默卡住时关麦，放宽会多开约 6 s 麦。卡顿成因也没坐实，院内 Wi-Fi 抖动和服务器 `_LIVE_WRITE_LOCK` 两种可能都还在。
+  - 开口打断后「这次不武装静音收麦」的豁免跨 runner 重启会丢（minor）。
+  - TTS 仍是未压缩 WAV。
+
+## 2026-11-30 01:37 UTC 打开两床（`NMU_BEDSIDE_SLOTS=2`）
+
+- PM 目录 300：`/opt/nmu/app/.env` 末尾加 `NMU_BEDSIDE_SLOTS=2`，备份 `/root/nmu-300-20261130-013725/env.before`。nmu 重启，MainPID 126992 → 142074，6 s 健康，`NRestarts=0`；公网 `/health` 200、`/docs` 404。
+- 300 的前提检查里，「R1 之后至少有一次新版页面上报」当时是 0 次（周末没人用）。按 Eric 11-29「直接部署上线」，只免这一条（`NO_NEW_EVIDENCE_OK=1`）；最近 6 h 没有旧版平板和旧版控制台在线、2 号床位行空着、空闲门过，这几条照查。
+- 生产上没做两位模拟受试者、四台设备的走查。回到单床：`bash 300-打开两床_R2.sh rollback`。
+
 ## 2026-11-27 17:41 UTC 上线 `d2ca3f1`（两床代码，开关不设；自动带练占床修复）
 
 - 起因：钱凯要两位老人同时做（11-26）。两床代码在本机四个浏览器配置上彩排（11-27），隔离检查全过；彩排和审计同时复现了几处单床生产代码里就有的占床问题。①生产 nmu 进程 `TZ=Asia/Shanghai`（主机 UTC），开场写场次活动时钟用 UTC naive，判据用本机 naive：新场一开就像放了 8 小时，「一个账号一次一场」失效。②自动带练期间这个时钟一直不动。③握手 protected 分支只核操作权，会把还在跑的自动带练换走：原场不暂停，正在录的回答被掐断。④接管遗弃床时，审计要等满 busy_timeout，实测 5.5 s，期间两床的 live 写都在排队。生产库只读核过：0 个悬空的 autonomous 场，9-03 之后 0 条管理员换床审计，现场还没发生过。
