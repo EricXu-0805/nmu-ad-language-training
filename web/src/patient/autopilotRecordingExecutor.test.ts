@@ -8,6 +8,7 @@ import {
   createStopLatch,
   finalizeCaptureThenNotify,
   sameCaptureIdentity,
+  type LocalAutopilotCaptureIdentity,
   type LocalAutopilotCapturePhase,
 } from "./autopilotCapturePresentation.ts";
 import {
@@ -1156,6 +1157,46 @@ test("被前台闸拒绝的开麦不消耗代际：同一 owner 的前两次合�
   await flushMicrotasks();
 
   assert.deepEqual(identities.map((row) => row.captureGeneration), [1, 2]);
+});
+
+test("同一 owner 下 runner 重启换了执行器，代际接着数，新捕获不会被判成旧的（2026-12-01 现场）", async (context) => {
+  const clock = clockDouble();
+  const devices = installDeviceDoubles(clock);
+  context.after(() => devices.restore());
+  const identities: LocalAutopilotCaptureIdentity[] = [];
+  let foreground = true;
+  let allocated = 0;
+  const shared = {
+    ownerGeneration: 12,
+    isForeground: () => foreground,
+    observe: (event: LocalAutopilotCaptureIdentity) => { identities.push(event); },
+    bootstrap: bootstrapHarness(clock, {
+      acquireLease: () => Promise.reject(new Error("本测试不开麦")),
+    }).ports,
+    nextCaptureGeneration: () => ++allocated,
+  };
+  const quiet = (capture: { started: Promise<unknown>; stopped: Promise<unknown> }) => {
+    capture.started.catch(() => {});
+    capture.stopped.catch(() => {});
+  };
+
+  const before = new BrowserAutopilotRecordingExecutor(SESSION, shared);
+  quiet(before.start(recordCommand() as never));
+  quiet(before.start(recordCommand() as never));
+  await flushMicrotasks();
+  const lastBeforeRestart = identities.at(-1)!;
+
+  const after = new BrowserAutopilotRecordingExecutor(SESSION, shared);
+  foreground = false;
+  assert.throws(() => after.start(recordCommand() as never), /离开前台/);
+  foreground = true;
+  quiet(after.start(recordCommand() as never));
+  await flushMicrotasks();
+  const firstAfterRestart = identities.at(-1)!;
+
+  assert.deepEqual(
+    [...new Set(identities.map((row) => row.captureGeneration))], [1, 2, 3]);
+  assert.equal(captureIdentityIsNewer(firstAfterRestart, lastBeforeRestart), true);
 });
 
 // ---------------- 生命周期闸：六段 pre-start 逐段收口 ----------------

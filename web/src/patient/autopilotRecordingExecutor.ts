@@ -1017,6 +1017,9 @@ export interface AutopilotVoiceSettingsSource {
 export interface BrowserAutopilotRecordingExecutorOptions {
   /** 本次 owner lease 代际；屏显事件靠它加 captureGeneration 区分新旧捕获。 */
   ownerGeneration: number;
+  /** 发下一个 captureGeneration。同一 owner 下 runner 重启会换执行器，编号必须接着数；
+   *  缺省 = 本执行器自己从 1 数。 */
+  nextCaptureGeneration?: () => number;
   isForeground?: () => boolean;
   observe?: LocalAutopilotCaptureObserver;
   ports?: ExactCaptureUploadPorts;
@@ -1033,11 +1036,13 @@ export class BrowserAutopilotRecordingExecutor implements AutopilotRecordingExec
   private readonly ports: ExactCaptureUploadPorts;
   private readonly bootstrap: AutopilotCaptureBootstrapPorts;
   private readonly voiceSettings: AutopilotVoiceSettingsSource | null;
-  private captureGeneration = 0;
+  private readonly nextCaptureGeneration: () => number;
 
   constructor(sessionId: string, options: BrowserAutopilotRecordingExecutorOptions) {
     this.sessionId = sessionId;
     this.ownerGeneration = options.ownerGeneration;
+    let ownCount = 0;
+    this.nextCaptureGeneration = options.nextCaptureGeneration ?? (() => ++ownCount);
     this.isForeground = options.isForeground
       ?? (() => document.visibilityState === "visible");
     this.observe = options.observe;
@@ -1056,7 +1061,7 @@ export class BrowserAutopilotRecordingExecutor implements AutopilotRecordingExec
       throw new AutopilotMediaError(
         "device_runtime_failed", "页面已离开前台，拒绝开启麦克风");
     }
-    this.captureGeneration += 1;
+    const captureGeneration = this.nextCaptureGeneration();
     const settings = this.voiceSettings;
     return new BrowserAutopilotCapture(
       this.sessionId,
@@ -1065,7 +1070,7 @@ export class BrowserAutopilotRecordingExecutor implements AutopilotRecordingExec
         sessionId: this.sessionId,
         commandKey: command.command_key,
         ownerGeneration: this.ownerGeneration,
-        captureGeneration: this.captureGeneration,
+        captureGeneration,
       },
       this.isForeground,
       this.observe,

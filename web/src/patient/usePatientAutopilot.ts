@@ -198,6 +198,9 @@ export function usePatientAutopilot(input: {
   const voiceSettingsRef = useRef<AutopilotVoiceSettingsCache | null>(null);
   const [localCapturePhase, setLocalCapturePhase] =
     useState<LocalAutopilotCapturePhase | null>(null);
+  // 连接一闪，runner 就在同一 owner 下重建录音执行器；编号要在这里接着数，
+  // 否则上一条录音留下的 persisting 比新捕获「新」，listening 全被当成迟到事件丢掉。
+  const captureGenerationRef = useRef(0);
   const capturedSessionRef = useRef<string | null>(null);
   capturedSessionRef.current = (input.sessionId as string | null) ?? null;
 
@@ -605,6 +608,7 @@ export function usePatientAutopilot(input: {
         );
         voiceSettingsRef.current = voiceSettings;
       }
+      const nextCaptureGeneration = () => ++captureGenerationRef.current;
       controller = new PatientAutopilotController({
         sessionId: input.sessionId as string,
         transport: autopilotHttpTransport,
@@ -624,6 +628,7 @@ export function usePatientAutopilot(input: {
           }),
         recording: new BrowserAutopilotRecordingExecutor(input.sessionId as string, {
           ownerGeneration: context.ownerGeneration,
+          nextCaptureGeneration,
           observe: observeCapturePhase,
           voiceSettings,
         }),

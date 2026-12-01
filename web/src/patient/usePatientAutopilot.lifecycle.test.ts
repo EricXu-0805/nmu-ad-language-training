@@ -157,6 +157,34 @@ test("录音执行器拿到的是本次 owner 代际，屏显事件才可能被�
   assert.match(SOURCE, /observe: observeCapturePhase/);
 });
 
+test("捕获代际的计数在 hook 顶层、跨 runner 重启接着数（2026-12-01 现场）", () => {
+  // 连接一闪 runner 就重建执行器而 owner 代际不变；计数若跟着执行器归零，上一条录音
+  // 留在状态里的 persisting 比新捕获「新」，之后一串录音都显示不出「正在听您说」。
+  const declared = SOURCE.indexOf("const captureGenerationRef = useRef(0);");
+  const runnerEffect = SOURCE.indexOf("const restored = await context.fence.runPassive(");
+  assert.ok(declared > 0 && declared < runnerEffect, "计数必须声明在 runner effect 之外");
+  assert.match(SOURCE, /const nextCaptureGeneration = \(\) => \+\+captureGenerationRef\.current;/);
+  assert.match(SOURCE, /new BrowserAutopilotRecordingExecutor\([^)]*?nextCaptureGeneration,\n/);
+});
+
+test("同一 owner 里旧执行器录过 5 条，新执行器的第一条 listening 照样上屏", () => {
+  const owner = { sessionId: SESSION, ownerGeneration: 2 };
+  let state: LocalAutopilotCapturePhase | null = null;
+  for (let generation = 1; generation <= 5; generation += 1) {
+    const identity = { ...owner, commandKey: `cmd-old-${generation}`, captureGeneration: generation };
+    state = reduceCapturePhase(state, { ...identity, phase: "listening" }, SESSION, identity.commandKey);
+    state = reduceCapturePhase(
+      state, { ...identity, phase: "persisting", stopReason: "silence" }, SESSION, identity.commandKey);
+  }
+  const fresh: LocalAutopilotCapturePhase = {
+    ...owner, commandKey: "cmd-after-restart", captureGeneration: 6, phase: "listening",
+  };
+  assert.deepEqual(reduceCapturePhase(state, fresh, SESSION, fresh.commandKey), fresh);
+  // 反面：编号若从 1 重来，这条就被丢掉——现场的症状。
+  assert.equal(
+    reduceCapturePhase(state, { ...fresh, captureGeneration: 1 }, SESSION, fresh.commandKey), state);
+});
+
 const INTERRUPTED: BargeInObservation = {
   sessionId: SESSION, commandKey: "cmd-question-hook-0001", itemRef: "itm-0001",
   turnSeq: 1, attemptSeq: 1, controlGeneration: 3, runnerGeneration: 7,
