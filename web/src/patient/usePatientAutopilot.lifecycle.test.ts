@@ -165,24 +165,9 @@ test("捕获代际的计数在 hook 顶层、跨 runner 重启接着数（2026-1
   assert.ok(declared > 0 && declared < runnerEffect, "计数必须声明在 runner effect 之外");
   assert.match(SOURCE, /const nextCaptureGeneration = \(\) => \+\+captureGenerationRef\.current;/);
   assert.match(SOURCE, /new BrowserAutopilotRecordingExecutor\([^)]*?nextCaptureGeneration,\n/);
-});
-
-test("同一 owner 里旧执行器录过 5 条，新执行器的第一条 listening 照样上屏", () => {
-  const owner = { sessionId: SESSION, ownerGeneration: 2 };
-  let state: LocalAutopilotCapturePhase | null = null;
-  for (let generation = 1; generation <= 5; generation += 1) {
-    const identity = { ...owner, commandKey: `cmd-old-${generation}`, captureGeneration: generation };
-    state = reduceCapturePhase(state, { ...identity, phase: "listening" }, SESSION, identity.commandKey);
-    state = reduceCapturePhase(
-      state, { ...identity, phase: "persisting", stopReason: "silence" }, SESSION, identity.commandKey);
-  }
-  const fresh: LocalAutopilotCapturePhase = {
-    ...owner, commandKey: "cmd-after-restart", captureGeneration: 6, phase: "listening",
-  };
-  assert.deepEqual(reduceCapturePhase(state, fresh, SESSION, fresh.commandKey), fresh);
-  // 反面：编号若从 1 重来，这条就被丢掉——现场的症状。
-  assert.equal(
-    reduceCapturePhase(state, { ...fresh, captureGeneration: 1 }, SESSION, fresh.commandKey), state);
+  // 只有这一处造执行器；计数只增不清。
+  assert.equal(SOURCE.split("new BrowserAutopilotRecordingExecutor(").length, 2);
+  assert.doesNotMatch(SOURCE, /captureGenerationRef\.current\s*=[^=]/);
 });
 
 const INTERRUPTED: BargeInObservation = {

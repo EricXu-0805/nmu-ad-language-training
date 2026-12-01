@@ -8,6 +8,7 @@ import {
   createStopLatch,
   finalizeCaptureThenNotify,
   sameCaptureIdentity,
+  type LocalAutopilotCaptureEvent,
   type LocalAutopilotCaptureIdentity,
   type LocalAutopilotCapturePhase,
 } from "./autopilotCapturePresentation.ts";
@@ -1197,6 +1198,55 @@ test("同一 owner 下 runner 重启换了执行器，代际接着数，新捕�
   assert.deepEqual(
     [...new Set(identities.map((row) => row.captureGeneration))], [1, 2, 3]);
   assert.equal(captureIdentityIsNewer(firstAfterRestart, lastBeforeRestart), true);
+});
+
+test("同一 owner 先录 3 条、runner 重启再录 4 条：共享编号时每条都先显示 listening 再显示 persisting", async (context) => {
+  const clock = clockDouble();
+  const devices = installDeviceDoubles(clock);
+  context.after(() => devices.restore());
+  // hook 里 observeCapturePhase 的身份过滤（这里只有一条命令，命令 key 过滤恒过）。
+  let onScreen: LocalAutopilotCapturePhase | null = null;
+  const observe = (event: LocalAutopilotCaptureEvent) => {
+    if (event.phase === "cleared") {
+      if (sameCaptureIdentity(onScreen, event)) onScreen = null;
+    } else if (captureIdentityIsNewer(event, onScreen)) {
+      onScreen = event;
+    }
+  };
+  let allocated = 0;
+  const harness = bootstrapHarness(clock);
+  const runner = () => new BrowserAutopilotRecordingExecutor(SESSION, {
+    ownerGeneration: 12, isForeground: () => true, observe,
+    ports: uploadPorts([], null), bootstrap: harness.ports,
+    nextCaptureGeneration: () => ++allocated,
+  });
+  const shown: string[] = [];
+  const record = async (executor: BrowserAutopilotRecordingExecutor) => {
+    const index = devices.devices.length;
+    const capture = executor.start(recordCommand() as never) as TestCapture;
+    capture.stopped.catch(() => {});
+    await pumpUntil(() => (devices.devices[index]?.starts ?? 0) > 0);
+    const device = devices.devices[index]!;
+    clock.set(clock.now() + 20);
+    device.fireStart();
+    await capture.started;
+    const listening = (onScreen as LocalAutopilotCapturePhase | null)?.phase;
+    device.pushData(4);
+    clock.set(clock.now() + 3_000);
+    capture.requestStop("user_done");
+    await flushMicrotasks();
+    device.fireStop();
+    await capture.stopped;
+    await capture.closed;
+    shown.push(`${listening}/${(onScreen as LocalAutopilotCapturePhase | null)?.phase}`);
+  };
+
+  const beforeRestart = runner();
+  for (let n = 0; n < 3; n += 1) await record(beforeRestart);
+  const afterRestart = runner();
+  for (let n = 0; n < 4; n += 1) await record(afterRestart);
+
+  assert.deepEqual(shown, Array(7).fill("listening/persisting"));
 });
 
 // ---------------- 生命周期闸：六段 pre-start 逐段收口 ----------------
