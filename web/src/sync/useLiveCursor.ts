@@ -25,14 +25,15 @@ import {
 
 const LIVE_POLL_MS = 800;
 const RECONNECT_GRACE_MS = 4500;
-const LIVE_CONTACT_STALE_MS = 4000;
+const LIVE_CONTACT_STALE_MS = 10000;
 const LIVE_FETCH_TIMEOUT_MS = 12000;
 
 class DeviceAuthorizationFailure extends Error {}
 
 // api.getLiveState 目前不接 AbortSignal；老人端在这里保留同样的相对路径、capability 与失效行为，
-// 4 秒未响应仍让页面停媒体，但留给慢响应独立的传输期限；每 4 秒取消会让
-// 持续稍慢于 4 秒的线路永远拿不到快照。12 秒的物理 abort 则保证真挂起可以重试。
+// 10 秒未响应才让页面停媒体，但留给慢响应独立的传输期限；12 秒的物理 abort 保证真挂起可以重试。
+// 原先 4 秒：2026-12-01 院内读长句时 WAV 下载把单次轮询拖慢 5–7 秒，自动带练因此被反复
+// 拆掉重建、该句重取多等 8 秒左右；赶上正在播或正在录就整段停下。开麦另有服务器逐次授权。
 async function fetchLiveState(
   signal: AbortSignal,
   credential: ReturnType<typeof selectDeviceCredential>,
@@ -289,7 +290,7 @@ export function useLiveCursor(): LiveState {
             publish({ connection: "reconnecting" });
             return;
           }
-          // 4 秒 stale timer 已停媒体；硬超时只负责释放传输以便下次重试。
+          // stale timer 已停媒体；硬超时只负责释放传输以便下次重试。
           // 普通瞬时失败仍保留原缓冲，避免单个丢包令适老界面闪烁。
           markFailed(timedOut);
         })
