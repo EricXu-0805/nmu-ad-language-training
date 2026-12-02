@@ -79,7 +79,29 @@ export async function assertRecoverableOutboxBlob(
   return blob;
 }
 
-/** Complete foreign evidence can coexist with a fresh command using a different ID. */
+/** 人工平面（useVoxRecorder）的条目不带 autopilotStopReason；自动带练每条录音落盘前都带。 */
+function isSameSessionManualEntry(entry: AudioOutboxEntry, sessionId: string): boolean {
+  return entry.sessionId === sessionId && entry.autopilotStopReason === undefined;
+}
+
+/**
+ * 开新麦前：哪些本机条目可以与这条新录音命令共存。
+ *
+ * 拒绝开麦：占用新命令 raw id 的条目；人工平面留下的本场次条目（那段人工回答要在
+ * 本场转人工补传，自动带练不越过它）。其余只核对字节完整、原样保留，不上传、不删除：
+ * 别的场次的条目，和本场次自动带练失败或被取代的旧命令留下的残留。后者能放行，
+ * 证明来自调用点：服务器此刻下发的是一条 raw id 不同的新 pending 录音命令，它只投影
+ * current_command_id，旧命令不会再成为 started，恢复链永远不会再要那份旧录音。
+ *
+ * 本场次残留的去向（服务端 app/main.py）：本场转人工时，人工平面录音器用本场凭据
+ * 补传，有 audioSaved 收据或精确 410 才删。下一场开麦前的外场清理拿的是新场次凭据，
+ * 登记和 audioSaved 都会被 409 device_session_mismatch 拒，拿不到收据；只有
+ * _superseded_capture_disposition 的 410 能删，条件是同一受试者、这台设备在旧场次
+ * 已没有有效配对、服务端对这个槽没有任何字节事实。已上传过字节的、换了受试者的、
+ * 旧场次配对仍有效的会一直留在本机。留着的每一条，之后每条录音开麦前都要重读核对
+ * 一次字节；成了外场条目后，每次页面加载后的第一条录音还要先为它们跑一轮外场清理
+ * （软预算 FOREIGN_DRAIN_SOFT_BUDGET_MS）。
+ */
 export async function assertForeignRecordingSnapshot(
   snapshot: AutopilotRecoverySnapshot,
   sessionId: string,
@@ -89,7 +111,7 @@ export async function assertForeignRecordingSnapshot(
   assertRecoverySnapshotUnambiguous(snapshot);
   for (const entry of snapshot.entries) {
     parseAudioOutboxEntry(entry);
-    if (entry.sessionId === sessionId || entry.rawAudioId === newRawAudioId) {
+    if (entry.rawAudioId === newRawAudioId || isSameSessionManualEntry(entry, sessionId)) {
       throw new Error("本机存在待恢复录音，禁止覆盖开新麦克风");
     }
   }
@@ -160,13 +182,16 @@ async function recoverAutopilotRecording(
   try {
     const snapshot = await deps.recoverySnapshot();
     assertRecoverySnapshotUnambiguous(snapshot);
-    const current = snapshot.entries.filter((entry) => entry.sessionId === sessionId);
-    const foreign = snapshot.entries.filter((entry) => entry.sessionId !== sessionId);
-    if (current.length > 1) {
-      throw new Error("自动驾驶恢复期存在多份待处置录音");
+    if (snapshot.entries.some((entry) => isSameSessionManualEntry(entry, sessionId))) {
+      throw new Error("本机有本场次人工录音尚未补传");
     }
+    // 只有 id 与这条 started 命令相同的本场次条目可以补传。本场次 id 不同的条目属于
+    // 失败或被取代的旧命令，与外场条目一样只核对完整、原样保留。
+    const current = snapshot.entries.filter((entry) => entry.sessionId === sessionId
+      && entry.rawAudioId === command.payload.raw_audio_id);
+    const retained = snapshot.entries.filter((entry) => !current.includes(entry));
     // A foreign entry with this command's ID is a collision, even without a current entry.
-    for (const entry of foreign) {
+    for (const entry of retained) {
       parseAudioOutboxEntry(entry);
       if (entry.rawAudioId === command.payload.raw_audio_id) {
         throw new Error("本机录音 outbox 标识冲突");
@@ -180,7 +205,7 @@ async function recoverAutopilotRecording(
         entry.durationSeconds, command.payload.max_duration_seconds);
       parseAudioOutboxEntry(entry);
     }
-    for (const other of foreign) await assertRecoverableOutboxBlob(other, deps.readBlob);
+    for (const other of retained) await assertRecoverableOutboxBlob(other, deps.readBlob);
     if (!entry) return null;
     const blob = await assertRecoverableOutboxBlob(entry, deps.readBlob);
     return await deps.finish(command, entry, blob);
@@ -266,11 +291,16 @@ function pausedWithoutCommand(
 /**
  * /next 说"当前没有命令"时，本机还得自己看一眼有没有没收口的录音。
  *
- * record_failed 第一次就发成功的话，ACK envelope 会被 complete 掉，但音频 outbox
- * 按设计仍然留着等人工处置。再刷新一次就既没有 pending ACK、服务器也还是 null——
- * 这时候恢复成 waiting_command 等于宣布"一切正常，继续轮询"，而本机那段录音还在。
- * 所以只要本会话还有待处置 outbox（或本机恢复状态根本读不出/非法），一律 hydrate
- * 成 paused：不开媒体、不上传。没有 exact ACK 就绝不伪造一条 record_failed。
+ * 读不出或非法的本机恢复状态，以及人工平面留下的本场次录音（要靠转人工补传），
+ * 一律 hydrate 成 paused：不开媒体、不上传，没有 exact ACK 就绝不伪造 record_failed。
+ *
+ * 自动带练的本场次条目不在这里判。record_failed 第一次就发成功时 ACK envelope 被
+ * complete、音频 outbox 留着，但同一步落下的终态失败 latch 让刷新在
+ * reconcileAutopilotTerminalLatch 就回到 paused，走不到这里。走到这里时 latch 为空
+ * 或已被严格新权威取代，这些条目只能是失败或被取代的旧命令的残留：服务器只投影
+ * current_command_id，旧命令不会再成为 started。它们与后面的录音共存；在这里判
+ * paused 的话，processing_attempt 期间 /next 恒为 null，被动轮询停、runner 不起，
+ * 服务器却还在跑。
  */
 async function hydrateIdleRuntime(
   sessionId: string,
@@ -287,7 +317,7 @@ async function hydrateIdleRuntime(
   if (snapshot.invalidBlobKeyCount > 0 || snapshot.legacyOrphans.length > 0) {
     return pausedWithoutCommand(lastDeviceEventSeq, "technical_failure");
   }
-  if (snapshot.entries.some((entry) => entry.sessionId === sessionId)) {
+  if (snapshot.entries.some((entry) => isSameSessionManualEntry(entry, sessionId))) {
     return pausedWithoutCommand(
       lastDeviceEventSeq, "inflight_command_recovery_required");
   }
@@ -335,7 +365,8 @@ export function reconcileAutopilotTerminalLatch(
  *    是过时证据，必须忽略，改用这次 /next 的新投影继续恢复。
  * 2. /next 给的是一条 started 录音命令 → 交给恢复链补 record_stopped 或
  *    同 revision 的 record_failed。
- * 3. /next 是 null 但本机还有待处置录音 → paused，不再开媒体。
+ * 3. /next 是 null 但本机恢复状态非法，或有人工平面的本场次录音 → paused，不再开
+ *    媒体。自动带练的本场次残留不算（见 hydrateIdleRuntime）。
  */
 export async function restoreAutopilotRuntimeAfterRefresh(
   ports: AutopilotRefreshPorts,

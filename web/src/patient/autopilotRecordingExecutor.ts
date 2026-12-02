@@ -744,8 +744,10 @@ class BrowserAutopilotCapture implements AutopilotRecordingCapture {
           () => this.bootstrap.recoverySnapshot(),
           isolateLateSettlement,
         );
-        // Only intact, distinct foreign entries may coexist with a new recording.
-        // Validate before recovery can mutate an entry, then validate what remains.
+        // Only intact entries under other raw IDs may coexist with a new recording:
+        // other sessions' entries and this session's superseded autopilot captures,
+        // never this session's manual-plane ones. Validate before recovery can
+        // mutate an entry, then validate what remains.
         await this.stage(
           deadline,
           "recording_recovery_validation",
