@@ -781,6 +781,17 @@ export function usePatientAutopilot(input: {
           window.dispatchEvent(new Event(DEVICE_PAIR_REQUIRED_EVENT));
           return;
         }
+        if (disposition === "issuer-revoked") {
+          // 暂停那条命令发给的是已被重连吊销的旧凭据,服务器以吊销本身作收麦证明;
+          // 本页没有在放的媒体,也没有证据要交。不是设备侧判死,平静地等研究者继续,
+          // resume 下降沿会重探。
+          stopSpeaking();
+          setMode("blocked");
+          setBlockedCalm(true);
+          setBlockedRetryExhausted(false);
+          setReason("练习已暂停，请稍候");
+          return;
+        }
         if (disposition === "blocked") {
           stopSpeaking();
           setMode("blocked");
