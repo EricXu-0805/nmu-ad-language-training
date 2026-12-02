@@ -72,6 +72,7 @@ import {
 } from "./autopilotDrainRetryPolicy.ts";
 import { settleAutopilotServerExit } from "./autopilotServerExitCoordinator.ts";
 import {
+  drainPendingUnlessReleased,
   exactAutopilotApiCode,
   planAutopilotProbeFailure,
 } from "./autopilotProbePolicy.ts";
@@ -377,7 +378,9 @@ export function usePatientAutopilot(input: {
           capability: activeCapability,
           transport: autopilotHttpTransport,
         });
-        const drained = await delivery.drainPending();
+        const drained = await drainPendingUnlessReleased(
+          () => delivery.drainPending(),
+          () => autopilotHttpTransport.next(sessionId));
         const restored = await loadServerRuntime(sessionId, delivery, drained);
         if (cancelled) return;
         stopSpeaking();
@@ -465,8 +468,8 @@ export function usePatientAutopilot(input: {
     // 而那正是这一档唯一的自愈路。
   }, [wakeNonce, visibleMode, probeKey, resolvedProbeKey, blockedRetryExhausted]);
 
-  // D5①:owner load 落到 paused/scope_completed(或 blocked 平静档)后本次挂载
-  // 再无轮询——接管+研究者 resume 之后患者端会永远停在「我们先休息一下」。
+  // D5①:owner load 落到 paused/scope_completed(或任一 blocked 档)后本次挂载
+  // 再无轮询——研究者 resume 之后患者端会永远停在原地。
   // 权威 session.paused 真→假下降沿恰好放行一次重探,走同一个 probeEpoch 门:
   // 服务器仍持有则回到同一终态(无环);已释放则 autopilot_not_active 走既有
   // stop-legacy 收口,回到 live 游标平面继续人工流程。
@@ -479,12 +482,10 @@ export function usePatientAutopilot(input: {
       serverPaused: input.serverPaused,
       mode: visibleMode,
       runtimePhase: serverContextRef.current?.runtime.phase ?? null,
-      blockedCalm,
-      blockedRetryExhausted,
     })) {
       setProbeEpoch((value) => value + 1);
     }
-  }, [input.serverPaused, visibleMode, blockedCalm, blockedRetryExhausted]);
+  }, [input.serverPaused, visibleMode]);
 
   // 每个 owner generation 恰好装一次页面事件监听，owner 一换就按序摘掉。
   // 摘监听本身不是失败：普通的 session/gate/所有权变化走各自的 shutdown。
@@ -781,6 +782,17 @@ export function usePatientAutopilot(input: {
           setMode("probing");
           setReason("老人端设备凭据已失效，请研究者重新配对");
           window.dispatchEvent(new Event(DEVICE_PAIR_REQUIRED_EVENT));
+          return;
+        }
+        if (disposition === "issuer-revoked") {
+          // 暂停那条命令发给的是已被重连吊销的旧凭据,服务器以吊销本身作收麦证明;
+          // 本页没有在放的媒体,也没有证据要交。不是设备侧判死,平静地等研究者继续,
+          // resume 下降沿会重探。
+          stopSpeaking();
+          setMode("blocked");
+          setBlockedCalm(true);
+          setBlockedRetryExhausted(false);
+          setReason("练习已暂停，请稍候");
           return;
         }
         if (disposition === "blocked") {

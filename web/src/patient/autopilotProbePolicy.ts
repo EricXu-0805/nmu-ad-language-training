@@ -72,3 +72,30 @@ export function planAutopilotProbeFailure(
     delayMs: Math.min(1_500 * (2 ** Math.min(retryAttempt, 4)), 15_000),
   };
 }
+
+/**
+ * 所有权探测先重放本 owner 滞留的回执，再读 /next。
+ *
+ * 重放被 409 拒绝、本会落 blocked 时，它只证明这条回执送不进去，证明不了本场还在
+ * 自动带练：换凭据后撞号的 autopilot_ack_conflict 由服务器先于模式检查判出，转人工
+ * 之后照样是它，老人端就永远回不到人工平面。所以只在这时多读一次 /next：拿到
+ * stop-legacy 的精确 409，就把它交给探测收口；200、别的拒绝、断网，一律原样抛回
+ * 回执的拒绝。回执不丢不改，切回自动带练时照样先重放它。
+ */
+export async function drainPendingUnlessReleased<T>(
+  drainPending: () => Promise<T>,
+  next: () => Promise<unknown>,
+): Promise<T> {
+  try {
+    return await drainPending();
+  } catch (refusal) {
+    if (!(refusal instanceof ApiError) || refusal.status !== 409
+        || classifyAutopilotProbeError(refusal) !== "blocked") throw refusal;
+    try {
+      await next();
+    } catch (error) {
+      if (classifyAutopilotProbeError(error) !== "blocked") throw error;
+    }
+    throw refusal;
+  }
+}

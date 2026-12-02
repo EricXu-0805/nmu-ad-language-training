@@ -35,3 +35,25 @@ test("manual plane waits for controller shutdown and actual owner-lock release",
     "controller-closed", "owner-release-requested", "owner-released", "legacy-may-mount",
   ]);
 });
+
+test("owner lease is released even when a concurrent passive refresh is refused", async () => {
+  const fence = new AutopilotExecutionFence();
+  let refuse!: (error: unknown) => void;
+  const passiveRun = fence.runPassive(
+    () => new Promise<void>((_resolve, reject) => { refuse = reject; }));
+  const events: string[] = [];
+  const exit = settleAutopilotServerExit({
+    fence,
+    shutdown: null,
+    ownerLease: {
+      release: () => { events.push("owner-release-requested"); },
+      released: Promise.resolve(),
+    },
+  });
+  for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
+  assert.deepEqual(events, []);
+  refuse(new Error("409 autopilot_runtime_inactive"));
+  await assert.rejects(passiveRun);
+  await exit;
+  assert.deepEqual(events, ["owner-release-requested"]);
+});

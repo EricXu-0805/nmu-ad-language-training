@@ -5,6 +5,7 @@ export type AutopilotDrainFailureDisposition =
   | "released"
   | "retry"
   | "repair-credential"
+  | "issuer-revoked"
   | "blocked";
 
 const RETRYABLE_CONFLICTS = new Set([
@@ -30,6 +31,13 @@ export function classifyAutopilotDrainFailure(
         || error.status >= 500) return "retry";
     if (error.status === 409 && code !== null && RETRYABLE_CONFLICTS.has(code)) {
       return "retry";
+    }
+    // The server checks this page's bearer (valid, active) before the issuer, and
+    // create_capability revokes every other capability of the session. A mismatch
+    // therefore means the paused command's issuer is a revoked capability, which
+    // the server itself accepts as media-terminal proof: nothing to prove here.
+    if (error.status === 409 && code === "autopilot_drain_device_mismatch") {
+      return "issuer-revoked";
     }
     return "blocked";
   }

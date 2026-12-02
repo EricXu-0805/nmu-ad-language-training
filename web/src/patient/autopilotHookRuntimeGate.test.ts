@@ -3,7 +3,16 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { ApiError } from "../apiResponse.ts";
 import type { AutopilotTerminalFailureLatch } from "./autopilotAckOutbox.ts";
+import {
+  resolvePatientAutopilotVisibleMode,
+  type PatientAutopilotMode,
+} from "./autopilotAdmission.ts";
+import {
+  classifyAutopilotDrainFailure,
+  pendingAckPermanentlyFenced,
+} from "./autopilotDrainRetryPolicy.ts";
 import {
   canStartAutopilotRunner,
   isAutopilotRuntimeTerminal,
@@ -12,11 +21,15 @@ import {
   shouldSchedulePassiveAutopilotPoll,
 } from "./autopilotHookRuntimeGate.ts";
 import {
+  drainPendingUnlessReleased,
+  planAutopilotProbeFailure,
+} from "./autopilotProbePolicy.ts";
+import {
   restoreAutopilotRuntimeAfterRefresh,
   type AutopilotRecoveryDependencies,
 } from "./autopilotRecordingRecovery.ts";
 import type { AutopilotAck, NextCommandProjection } from "./autopilotProtocol.ts";
-import type { AutopilotRuntimeState } from "./autopilotRuntime.ts";
+import type { AutopilotRuntimePhase, AutopilotRuntimeState } from "./autopilotRuntime.ts";
 
 test("isAutopilotRuntimeTerminal 只认 paused 与 scope_completed", () => {
   assert.equal(isAutopilotRuntimeTerminal("paused"), true);
@@ -147,7 +160,7 @@ test("源码接线守卫：usePatientAutopilot 确实调用了 bootstrap/should-
 
 // ---------------- D5①:服务端 resume 事实要能解开终态死角 ----------------
 
-test("D5①:session.paused 真→假的权威下降沿,在 server-终态或 blocked-平静档时恰好放行一次重探", () => {
+test("D5①:session.paused 真→假的权威下降沿,在 server-终态或任一 blocked 档时恰好放行一次重探", () => {
   // 病根:一次 owner load 落到 paused 后,本次挂载再无任何轮询——接管+resume
   // 之后患者端永远停在「我们先休息一下」。resume 下降沿是唯一的权威解锁信号。
   const base = {
@@ -155,28 +168,24 @@ test("D5①:session.paused 真→假的权威下降沿,在 server-终态或 bloc
     serverPaused: false,
     mode: "server" as const,
     runtimePhase: "paused" as const,
-    blockedCalm: false,
-    blockedRetryExhausted: false,
   };
   assert.equal(shouldReprobeAfterServerResume(base), true);
   assert.equal(shouldReprobeAfterServerResume({
     ...base, runtimePhase: "scope_completed",
   }), true);
-  // blocked 平静档(runtime 被服务器收走)同样等这次 resume 醒来。
   assert.equal(shouldReprobeAfterServerResume({
-    ...base, mode: "blocked", runtimePhase: null, blockedCalm: true,
+    ...base, mode: "blocked", runtimePhase: null,
   }), true);
   // 非下降沿不放行:一直暂停/一直活跃都不是 resume 事实。
   assert.equal(shouldReprobeAfterServerResume({ ...base, previousServerPaused: false }), false);
   assert.equal(shouldReprobeAfterServerResume({ ...base, serverPaused: true }), false);
+  assert.equal(shouldReprobeAfterServerResume({
+    ...base, mode: "blocked", runtimePhase: null, previousServerPaused: false,
+  }), false);
   // 活跃 server runner(非终态)自有轮询,不额外重探。
   assert.equal(shouldReprobeAfterServerResume({ ...base, runtimePhase: "recording" }), false);
   assert.equal(shouldReprobeAfterServerResume({ ...base, runtimePhase: null }), false);
-  // blocked 告警档(设备侧判死)必须留给研究者处置,不自动醒。
-  assert.equal(shouldReprobeAfterServerResume({
-    ...base, mode: "blocked", runtimePhase: null, blockedCalm: false,
-  }), false);
-  // legacy/probing 不需要:legacy 本来就跟 live 通道走,probing 已在探测。
+  // legacy 本来就跟 live 通道走;probing 已在探测,重启在途探测反而会先放 owner 锁。
   assert.equal(shouldReprobeAfterServerResume({ ...base, mode: "legacy" }), false);
   assert.equal(shouldReprobeAfterServerResume({ ...base, mode: "probing" }), false);
 });
@@ -193,32 +202,195 @@ test("D5① 源码接线守卫:usePatientAutopilot 用 serverPaused 下降沿消
   assert.match(shell, /serverPaused: session\?\.paused === true/);
 });
 
-// 「重试预算耗尽」是唯一没有自愈路径的 blocked,而它恰恰是最纯粹的瞬时断网:
-// 退避 1.5+3+6+12+15 = 37.5 秒累计连不上服务器就会落进来。网络 10 秒后恢复、
-// 服务端一切正常,控制台继续发唤醒,一次都消费不掉——老人端就这么停在那里。
-// 重探只是一次读:探得通就回到 live 游标平面,探不通仍然 fail-closed 停在原地。
-test("D5②:重试预算耗尽的 blocked 也放行一次重探——这是断网恢复唯一的自愈路", () => {
-  const base = {
+// 2026-12-02 S2:12 次「继续」里 8 次老人端一次 /autopilot/next 都没发。每一次都停在
+// blocked 告警档——#6 是收麦把别人的 409 判成告警,#19 起是换凭据后旧命令的
+// drain device mismatch。研究者点「继续」本身就是处置,服务器只在已有收麦或终止
+// 证明时才接受 resume;重探只是一次读,条件仍不成立就落回 blocked,fail-closed。
+test("D5③:blocked 告警档也等这次 resume 醒来——平静、耗尽、告警三档一视同仁", () => {
+  const edge = {
     previousServerPaused: true, serverPaused: false,
     mode: "blocked" as const, runtimePhase: null,
   };
-  assert.equal(shouldReprobeAfterServerResume(
-    { ...base, blockedCalm: false, blockedRetryExhausted: true }), true);
-  // 平静档照旧放行。
-  assert.equal(shouldReprobeAfterServerResume(
-    { ...base, blockedCalm: true, blockedRetryExhausted: false }), true);
-  // 既不平静也没耗尽 = 设备侧判死的告警档,仍然留给研究者处置,不自动醒。
-  assert.equal(shouldReprobeAfterServerResume(
-    { ...base, blockedCalm: false, blockedRetryExhausted: false }), false);
-  // 下降沿这个前提不变:没有「暂停真→假」就不重探。
-  assert.equal(shouldReprobeAfterServerResume(
-    { ...base, previousServerPaused: false, blockedCalm: false,
-      blockedRetryExhausted: true }), false);
+  assert.equal(shouldReprobeAfterServerResume(edge), true);
+  assert.equal(shouldReprobeAfterServerResume({ ...edge, previousServerPaused: false }), false);
+  assert.equal(shouldReprobeAfterServerResume({ ...edge, serverPaused: true }), false);
 });
 
-test("D5② 源码接线守卫:usePatientAutopilot 真的把 blockedRetryExhausted 喂进那个闸", () => {
+test("D5① 边沿源码锚:先取 lastServerPaused 的上一值再记下这一值,依赖只有 serverPaused 与 visibleMode", () => {
   const source = readFileSync(
-    new URL("./usePatientAutopilot.ts", import.meta.url), "utf8");
-  assert.match(source, /blockedRetryExhausted/);
-  assert.match(source, /shouldReprobeAfterServerResume\(\{[\s\S]{0,400}blockedRetryExhausted/);
+    join(dirname(fileURLToPath(import.meta.url)), "usePatientAutopilot.ts"), "utf8");
+  const start = source.indexOf("const lastServerPaused = useRef(input.serverPaused);");
+  const end = source.indexOf("}, [input.serverPaused, visibleMode]);", start);
+  assert.ok(start > 0 && end > start, "resume 下降沿 effect 的依赖必须恰好是这两项");
+  const effect = source.slice(start, end);
+  const readAt = effect.indexOf("const previousServerPaused = lastServerPaused.current;");
+  const writeAt = effect.indexOf("lastServerPaused.current = input.serverPaused;");
+  const gateAt = effect.indexOf("shouldReprobeAfterServerResume({");
+  // 电平触发(只看「此刻没暂停」)会在每次 visibleMode 变化时重探,探测失败落回
+  // blocked 又是一次变化——那就是请求环。必须是「上一值真、这一值假」的边沿。
+  assert.ok(readAt > 0 && writeAt > readAt && gateAt > writeAt, "先读上一值、再写这一值、再过闸");
+  assert.match(effect,
+    /shouldReprobeAfterServerResume\(\{\s*previousServerPaused,\s*serverPaused: input\.serverPaused,/);
+  assert.doesNotMatch(effect, /blockedCalm|blockedRetryExhausted/);
+  // lastServerPaused 只在这一处写:别处改它会凭空造出或吞掉下降沿。
+  assert.equal(source.split("lastServerPaused.current =").length, 2);
+});
+
+// ---------------- D5④/D5⑤:按渲染顺序喂入真实序列 ----------------
+
+interface RenderFrame {
+  serverPaused: boolean;
+  mode: PatientAutopilotMode;
+  runtimePhase: AutopilotRuntimePhase | null;
+}
+
+function frame(
+  serverPaused: boolean,
+  mode: PatientAutopilotMode,
+  runtimePhase: AutopilotRuntimePhase | null = null,
+): RenderFrame {
+  return { serverPaused, mode, runtimePhase };
+}
+
+/**
+ * 复刻 hook 里 resume 下降沿 effect 的记账:lastServerPaused 只在 effect 里改,
+ * 依赖 [input.serverPaused, visibleMode] 没变的渲染不跑 effect。闸是生产函数,
+ * 接线由上面的「D5① 边沿源码锚」钉住。返回这一帧是否 bump 了 probeEpoch。
+ */
+function resumeEdgeEffect(mountServerPaused: boolean): (next: RenderFrame) => boolean {
+  const lastServerPaused = { current: mountServerPaused };
+  let deps: readonly [boolean, PatientAutopilotMode] | null = null;
+  return (next) => {
+    if (deps !== null && deps[0] === next.serverPaused && deps[1] === next.mode) return false;
+    deps = [next.serverPaused, next.mode];
+    const previousServerPaused = lastServerPaused.current;
+    lastServerPaused.current = next.serverPaused;
+    return shouldReprobeAfterServerResume({
+      previousServerPaused,
+      serverPaused: next.serverPaused,
+      mode: next.mode,
+      runtimePhase: next.runtimePhase,
+    });
+  };
+}
+
+function firedAt(frames: RenderFrame[], effect: (next: RenderFrame) => boolean): number[] {
+  return frames.map(effect).flatMap((fired, index) => fired ? [index] : []);
+}
+
+test("D5④:按渲染顺序喂入 12-02 S2 序列,每次「继续」恰好重探一次,其余渲染一次都不触发", () => {
+  // A 路(#5→#6):上传卡住、runner 先被拆,服务器按 record_failed 暂停,runtime 停在
+  // 陈旧的 recording,被动 /next 409 runtime_inactive 写下 blocked。B 路(#8→#9):老人
+  // 按暂停,runner 自己推到 paused。重探仍被拒就落回 blocked:没有下降沿,不再重探。
+  assert.deepEqual(firedAt([
+    frame(false, "probing"),
+    frame(false, "server", "recording"),
+    frame(true, "server", "recording"),
+    frame(true, "blocked"),
+    frame(false, "blocked"),
+    frame(false, "probing"),
+    frame(false, "server", "waiting_command"),
+    frame(true, "server", "paused"),
+    frame(false, "server", "paused"),
+    frame(false, "probing"),
+    frame(false, "blocked"),
+    frame(false, "blocked"),
+  ], resumeEdgeEffect(false)), [4, 8]);
+
+  // C 路(#19 起):换凭据后整页重挂载,挂上时就在暂停里。收麦问到的是旧凭据发的
+  // 暂停命令(drain device mismatch),探测 /next 拿到 runtime_inactive,都落 blocked。
+  const mismatch = new ApiError(409, "收麦回执不属于该命令的当前发行设备", {
+    code: "autopilot_drain_device_mismatch",
+    message: "收麦回执不属于该命令的当前发行设备",
+  }, "nested-detail");
+  assert.equal(classifyAutopilotDrainFailure(mismatch), "issuer-revoked");
+  assert.deepEqual(firedAt([
+    frame(true, "probing"),
+    frame(true, "blocked"),
+    frame(false, "blocked"),
+    frame(false, "probing"),
+    frame(false, "server", "waiting_command"),
+    frame(true, "server", "paused"),
+    frame(true, "blocked"),
+    frame(false, "blocked"),
+  ], resumeEdgeEffect(true)), [2, 7]);
+});
+
+test("D5⑤:转为人工后研究者继续,下降沿重探一次,/next 409 not_active 走 stop-legacy 回人工平面", () => {
+  const notActive = new ApiError(409, "当前场次没有运行中的 P0a", {
+    code: "autopilot_not_active", message: "当前场次没有运行中的 P0a",
+  }, "nested-detail");
+  const probeKey = "S-TAKEOVER\u0000capability-epoch";
+  // 暂停时老人端停在 server 终态或任一 blocked 档(平静、耗尽、告警,闸不再区分)。
+  for (const paused of [frame(true, "server", "paused"), frame(true, "blocked")]) {
+    const tablet = resumeEdgeEffect(true);
+    // 研究者暂停 → 收麦 → 「转为人工操作」:服务器改 manual,老人端这几帧不变。
+    assert.equal(tablet(paused), false);
+    // 研究者在人工流程里点继续:权威 session.paused 真→假。
+    assert.equal(tablet({ ...paused, serverPaused: false }), true, paused.mode);
+    // 重探先回 probing,GET /next 得到 409 autopilot_not_active。
+    assert.equal(tablet(frame(false, "probing")), false);
+    assert.deepEqual(planAutopilotProbeFailure(notActive, 0),
+      { action: "stop-legacy", disposition: "legacy-inactive" });
+    // 探测 catch 写 mode=legacy 并钉住 resolvedProbeKey(见下一条源码锚)。
+    const visible = resolvePatientAutopilotVisibleMode({
+      hasSession: true, hasExactCapability: true,
+      probeKey, resolvedProbeKey: probeKey, resolvedMode: "legacy",
+    });
+    assert.equal(visible, "legacy");
+    // 人工平面跟 live 通道走:之后的暂停/继续不再重探,不会形成 409 风暴。
+    assert.deepEqual(firedAt([
+      frame(false, visible), frame(true, visible), frame(false, visible),
+    ], tablet), []);
+  }
+});
+
+test("D5⑤ 源码锚:探测 catch 的 stop-legacy 收口写 legacy、清原因、钉住 resolvedProbeKey", () => {
+  const source = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "usePatientAutopilot.ts"), "utf8");
+  assert.match(source,
+    /if \(failurePlan\.action === "stop-legacy"\) \{\s*probeRetryAttempt\.current = 0;\s*setMode\("legacy"\);\s*setReason\(null\);\s*setResolvedProbeKey\(probeKey\);/);
+});
+
+test("D5⑤ 撞号滞留回执:转人工后重探先撞 409 ack_conflict,/next 的 not_active 照样把老人端送回人工平面", async () => {
+  // 12-02 C 路:换凭据后第一条 ACK 撞上旧凭据用过的序号,envelope 留在 outbox。
+  // apply_device_ack 先判重放、后看模式,转人工之后它仍是 409 autopilot_ack_conflict,
+  // 不是能丢的 command_not_current;探测先重放它,原来每次都在这里落回告警档。
+  const conflict = new ApiError(409, "设备回执幂等事实或事件序号冲突", {
+    code: "autopilot_ack_conflict", message: "设备回执幂等事实或事件序号冲突",
+  }, "nested-detail");
+  const notActive = new ApiError(409, "当前场次没有运行中的 P0a", {
+    code: "autopilot_not_active", message: "当前场次没有运行中的 P0a",
+  }, "nested-detail");
+  assert.equal(pendingAckPermanentlyFenced(conflict), false);
+  const probeKey = "S-STUCK-ACK\u0000capability-epoch";
+  const tablet = resumeEdgeEffect(true);
+  assert.equal(tablet(frame(true, "blocked")), false);
+  // 转人工之后研究者点继续:下降沿重探一次。
+  assert.equal(tablet(frame(false, "blocked")), true);
+  assert.equal(tablet(frame(false, "probing")), false);
+  const probeError = await drainPendingUnlessReleased(
+    async () => { throw conflict; },
+    async () => { throw notActive; },
+  ).then(() => assert.fail("探测不应成功"), (error: unknown) => error);
+  assert.deepEqual(planAutopilotProbeFailure(probeError, 0),
+    { action: "stop-legacy", disposition: "legacy-inactive" });
+  const visible = resolvePatientAutopilotVisibleMode({
+    hasSession: true, hasExactCapability: true,
+    probeKey, resolvedProbeKey: probeKey, resolvedMode: "legacy",
+  });
+  assert.equal(visible, "legacy");
+  assert.deepEqual(firedAt([
+    frame(false, visible), frame(true, visible), frame(false, visible),
+  ], tablet), []);
+
+  // 点的是「继续」而不是转人工:服务器仍在自动带练(/next 200),回执的拒绝原样
+  // 落告警档。接着自动带练要靠 ACK 序号接续让新凭据不再撞号;已卡住的凭据要重新配对。
+  const stillOwned = await drainPendingUnlessReleased(
+    async () => { throw conflict; },
+    async () => null,
+  ).then(() => assert.fail("探测不应成功"), (error: unknown) => error);
+  assert.equal(stillOwned, conflict);
+  assert.deepEqual(planAutopilotProbeFailure(stillOwned, 0),
+    { action: "stop-blocked", retryExhausted: false });
 });
