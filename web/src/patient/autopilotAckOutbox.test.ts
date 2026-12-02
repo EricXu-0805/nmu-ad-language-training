@@ -9,6 +9,7 @@ import {
   parseAutopilotAckCheckpoint,
   parseAutopilotAckEnvelope,
   sameAutopilotAckEnvelope,
+  seedAutopilotAckCheckpoint,
   type AutopilotAckEnvelope,
 } from "./autopilotAckOutbox.ts";
 import { buildAutopilotAck, type NextCommandProjection } from "./autopilotProtocol.ts";
@@ -130,6 +131,82 @@ test("跨 owner/session 的 checkpoint 由 blobStore 层拒绝（此处验证字
   });
   assert.equal(parsed.ownerKey, OWNER_KEY);
   assert.equal(parsed.sessionId, SESSION_ID);
+});
+
+function envelopeAt(
+  ownerKey: string, sessionId: string, lastSeq: number,
+  facts: Parameters<typeof buildAutopilotAck>[3] = { ack_type: "tts_started" },
+): AutopilotAckEnvelope {
+  const command = question();
+  const ack = buildAutopilotAck(
+    command, lastSeq, `ack:${facts.ack_type}:${lastSeq + 1}:00000000-0000-4000-8000-00000000000${lastSeq % 10}`,
+    facts);
+  return createAutopilotAckEnvelope({ ownerKey, sessionId, command, ack, nowMs: 1 });
+}
+
+test("换凭据：新 owner 的种子接在本机同场次全部 checkpoint 与 pending 的最大序号上，latch 不继承", () => {
+  const NEW_OWNER = "b".repeat(64);
+  const SECOND_OWNER = "c".repeat(64);
+  const OTHER_SESSION_OWNER = "d".repeat(64);
+  // 旧凭据：3 号是一条已收口的 tts_failed（带 latch），4 号还没收口。
+  const latched = nextAutopilotAckCheckpoint(envelopeAt(OWNER_KEY, SESSION_ID, 2, {
+    ack_type: "tts_failed", error_code: "audio_playback_failed",
+  }), 2);
+  const stillPending = envelopeAt(OWNER_KEY, SESSION_ID, 3);
+  // 更早的另一张凭据只留下一份迁移读的 v1 checkpoint。
+  const legacy = {
+    schemaVersion: 1, ownerKey: SECOND_OWNER, sessionId: SESSION_ID,
+    lastDeviceEventSeq: 2, updatedAtMs: 1,
+  };
+  const otherSession = createAutopilotAckCheckpoint({
+    ownerKey: OTHER_SESSION_OWNER, sessionId: "S-OUTBOX-OTHER", lastDeviceEventSeq: 40, nowMs: 1,
+  });
+  const otherSessionPending = envelopeAt(OTHER_SESSION_OWNER, "S-OUTBOX-OTHER", 40);
+
+  const seeded = seedAutopilotAckCheckpoint({
+    ownerKey: NEW_OWNER, sessionId: SESSION_ID, nowMs: 9,
+    checkpoints: [otherSession, legacy, latched],
+    pendings: [otherSessionPending, stillPending],
+  });
+
+  assert.deepEqual(seeded, {
+    schemaVersion: 2, ownerKey: NEW_OWNER, sessionId: SESSION_ID,
+    lastDeviceEventSeq: 4, updatedAtMs: 9, latch: null,
+  });
+  assert.equal(stillPending.ack.device_event_seq, 4);
+  assert.equal(checkpointTerminalFailureLatch(latched)?.ack.device_event_seq, 3);
+  // 只有 checkpoint 时同样接上；最大的那份恰好带 latch，种子照样不带。
+  const fromCheckpoints = seedAutopilotAckCheckpoint({
+    ownerKey: NEW_OWNER, sessionId: SESSION_ID, checkpoints: [legacy, latched], pendings: [],
+  });
+  assert.equal(fromCheckpoints?.lastDeviceEventSeq, 3);
+  assert.equal(checkpointTerminalFailureLatch(fromCheckpoints), null);
+});
+
+test("换凭据：没有可接续的序号就不写种子；解析不了的行不参与取最大值", () => {
+  const NEW_OWNER = "b".repeat(64);
+  const forged = {
+    schemaVersion: 2, ownerKey: "e".repeat(64), sessionId: SESSION_ID,
+    lastDeviceEventSeq: 99, updatedAtMs: 1, latch: null, extra: true,
+  };
+  const forgedPending = { ...envelopeAt("e".repeat(64), SESSION_ID, 98), commandKey: "cmd-forged" };
+  const otherSession = createAutopilotAckCheckpoint({
+    ownerKey: "d".repeat(64), sessionId: "S-OUTBOX-OTHER", lastDeviceEventSeq: 40, nowMs: 1,
+  });
+  for (const rows of [
+    { checkpoints: [], pendings: [] },
+    { checkpoints: [otherSession], pendings: [envelopeAt("d".repeat(64), "S-OUTBOX-OTHER", 40)] },
+    { checkpoints: [forged, null, "row", 7], pendings: [forgedPending, undefined] },
+  ]) {
+    assert.equal(seedAutopilotAckCheckpoint({ ownerKey: NEW_OWNER, sessionId: SESSION_ID, ...rows }), null);
+  }
+  const genuine = createAutopilotAckCheckpoint({
+    ownerKey: OWNER_KEY, sessionId: SESSION_ID, lastDeviceEventSeq: 3, nowMs: 1,
+  });
+  assert.equal(seedAutopilotAckCheckpoint({
+    ownerKey: NEW_OWNER, sessionId: SESSION_ID,
+    checkpoints: [forged, genuine], pendings: [forgedPending],
+  })?.lastDeviceEventSeq, 3);
 });
 
 test("nextAutopilotAckLatch：tts_failed/record_failed 落 latch，其余全部清空", () => {
