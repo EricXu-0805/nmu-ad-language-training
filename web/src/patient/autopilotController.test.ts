@@ -1706,6 +1706,13 @@ class ReplacementStore implements AutopilotAckStore {
     return { pending: deepClone(this.pending), checkpoint: deepClone(this.checkpoint) };
   }
 
+  /** 单 owner 替身：没有别的凭据可接续，seed 恒为只读、不记账。 */
+  async seed(): Promise<{
+    pending: AutopilotAckEnvelope | null; checkpoint: AutopilotAckCheckpoint | null;
+  }> {
+    return { pending: deepClone(this.pending), checkpoint: deepClone(this.checkpoint) };
+  }
+
   async stage(entry: AutopilotAckEnvelope): Promise<void> {
     this.events.push(`stage:${entry.ack.ack_type}`);
     this.staged.push(deepClone(entry));

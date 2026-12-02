@@ -7,10 +7,12 @@ import {
   type AutopilotAckStore,
 } from "./autopilotAckDelivery.ts";
 import {
+  checkpointTerminalFailureLatch,
   createAutopilotAckCheckpoint,
   createAutopilotAckEnvelope,
   fingerprintAutopilotCapability,
   nextAutopilotAckCheckpoint,
+  seedAutopilotAckCheckpoint,
   type AutopilotAckCheckpoint,
   type AutopilotAckEnvelope,
 } from "./autopilotAckOutbox.ts";
@@ -108,6 +110,8 @@ class MemoryAckStore implements AutopilotAckStore {
   events: string[] = [];
 
   async snapshot() { return { pending: this.pending, checkpoint: this.checkpoint }; }
+  // 单 owner 替身：没有别的凭据可接续，seed 恒为只读，原样交回当前快照。
+  async seed() { return this.snapshot(); }
   async stage(entry: AutopilotAckEnvelope) {
     this.events.push("stage");
     if (this.pending && JSON.stringify(this.pending) !== JSON.stringify(entry)) throw new Error("conflict");
@@ -341,6 +345,7 @@ test("durable stage 证明之前：transport.ack 调用 0 次、seq 0 推进、�
   let transportCalls = 0;
   const gated: AutopilotAckStore = {
     snapshot: () => store.snapshot(),
+    seed: () => store.seed(),
     stage: async (entry) => { store.events.push("stage"); await stageGate; store.pending = entry; },
     stageRecordStoppedAndCompleteAudio: (entry) =>
       store.stageRecordStoppedAndCompleteAudio(entry),
@@ -475,6 +480,13 @@ class SettlementStore implements AutopilotAckStore {
     this.events.push("snapshot");
     if (this.snapshotGate) await this.snapshotGate;
     if (this.snapshotThrows) throw new Error("本机 ACK 存储不可读");
+    return { pending: deepClone(this.pending), checkpoint: deepClone(this.checkpoint) };
+  }
+
+  /** 单 owner 替身：没有别的凭据可接续，seed 恒为只读、不记账，结算 oracle 只数结算动作。 */
+  async seed(): Promise<{
+    pending: AutopilotAckEnvelope | null; checkpoint: AutopilotAckCheckpoint | null;
+  }> {
     return { pending: deepClone(this.pending), checkpoint: deepClone(this.checkpoint) };
   }
 
@@ -1999,4 +2011,162 @@ test("非围栏拒因(如暂停窗口的 runtime_inactive)照旧保留待重放"
   await assert.rejects(() => recovered.drainPending(), (error: unknown) => error === pausedWindow);
   // exact envelope 原样保留:恢复后重放才可能拿到围栏拒因并被安全丢弃。
   assert.equal(store.pending?.ack.device_event_seq, 1);
+});
+
+// ---------------- 换凭据（re-attach）之后的设备事件序号 ----------------
+
+const reattached: DeviceCapabilityRecord = { ...capability, capability: "y".repeat(43) };
+const otherSession: DeviceCapabilityRecord = {
+  capability: "z".repeat(43), sessionId: "S-ACK-OTHER", expiresAt: capability.expiresAt,
+};
+
+/**
+ * 一台设备上全部 owner 共用的 ACK 存储：换凭据后新旧 owner 并存。stage 守与 blobStore
+ * 同一条「序号 = checkpoint + 1」不变量；seed 调生产那份决策核心，替身自己不取最大值。
+ */
+class DeviceAckStore implements AutopilotAckStore {
+  pendings = new Map<string, AutopilotAckEnvelope>();
+  checkpoints = new Map<string, AutopilotAckCheckpoint>();
+  seedCalls: string[] = [];
+
+  async snapshot(ownerKey: string) {
+    return {
+      pending: deepClone(this.pendings.get(ownerKey) ?? null),
+      checkpoint: deepClone(this.checkpoints.get(ownerKey) ?? null),
+    };
+  }
+
+  async seed(ownerKey: string, sessionId: string) {
+    this.seedCalls.push(ownerKey);
+    if (!this.pendings.has(ownerKey) && !this.checkpoints.has(ownerKey)) {
+      const seeded = seedAutopilotAckCheckpoint({
+        ownerKey, sessionId, nowMs: 1,
+        checkpoints: [...this.checkpoints.values()], pendings: [...this.pendings.values()],
+      });
+      if (seeded) this.checkpoints.set(ownerKey, seeded);
+    }
+    return this.snapshot(ownerKey);
+  }
+
+  async stage(entry: AutopilotAckEnvelope) {
+    const lastSeq = this.checkpoints.get(entry.ownerKey)?.lastDeviceEventSeq ?? 0;
+    if (this.pendings.has(entry.ownerKey) || entry.ack.device_event_seq !== lastSeq + 1) {
+      throw new Error("自动驾驶 ACK 事件序号不连续");
+    }
+    this.pendings.set(entry.ownerKey, deepClone(entry));
+  }
+
+  async stageRecordStoppedAndCompleteAudio(entry: AutopilotAckEnvelope) { await this.stage(entry); }
+
+  async complete(entry: AutopilotAckEnvelope) {
+    assert.deepEqual(this.pendings.get(entry.ownerKey), entry);
+    this.checkpoints.set(entry.ownerKey, nextAutopilotAckCheckpoint(entry, 1));
+    this.pendings.delete(entry.ownerKey);
+  }
+}
+
+/** 某张凭据在本机留下的痕迹：checkpoint 收口在 lastSeq，可选再挂一条没收口的 lastSeq+1。 */
+async function leaveOwnerTrail(
+  store: DeviceAckStore, record: DeviceCapabilityRecord, lastSeq: number, stillPending: boolean,
+): Promise<string> {
+  const ownerKey = await fingerprintAutopilotCapability(record);
+  if (lastSeq > 0) {
+    store.checkpoints.set(ownerKey, createAutopilotAckCheckpoint({
+      ownerKey, sessionId: record.sessionId, lastDeviceEventSeq: lastSeq, nowMs: 1,
+    }));
+  }
+  if (stillPending) {
+    const command = question();
+    store.pendings.set(ownerKey, createAutopilotAckEnvelope({
+      ownerKey, sessionId: record.sessionId, command, nowMs: 1,
+      ack: buildAutopilotAck(command, lastSeq,
+        `ack:tts_started:${lastSeq + 1}:00000000-0000-4000-8000-0000000000aa`,
+        { ack_type: "tts_started" }),
+    }));
+  }
+  return ownerKey;
+}
+
+function sentAcks(sent: AutopilotAck[]) {
+  return {
+    next: async () => null,
+    ack: async (_sid: string, _key: string, ack: AutopilotAck) => {
+      sent.push(ack);
+      return ttsStartedReceipt(ack);
+    },
+  };
+}
+
+for (const stillPending of [false, true]) {
+  test(`换凭据：新凭据的第一条 ACK 接在旧凭据${stillPending ? "仍未收口的 pending" : "的 checkpoint"} 之后，不再从 1 撞号`, async () => {
+    const store = new DeviceAckStore();
+    const oldOwner = await leaveOwnerTrail(store, capability, 4, stillPending);
+    const newOwner = await fingerprintAutopilotCapability(reattached);
+    const sent: AutopilotAck[] = [];
+    const delivery = await DurableAutopilotAckDelivery.create({
+      capability: reattached, store, transport: sentAcks(sent),
+    });
+    const inherited = stillPending ? 5 : 4;
+
+    assert.equal(delivery.initialDeviceEventSeq, inherited);
+    assert.deepEqual(store.seedCalls, [newOwner]);
+    assert.equal(checkpointTerminalFailureLatch(store.checkpoints.get(newOwner) ?? null), null);
+    // 旧凭据的 pending 不归新凭据重放：它已被吊销，重放只会换来 401。
+    assert.equal(await delivery.drainPending(), null);
+
+    await delivery.send(question(), inherited, { ack_type: "tts_started" });
+    assert.deepEqual(sent.map((ack) => ack.device_event_seq), [inherited + 1]);
+    assert.equal(store.checkpoints.get(newOwner)?.lastDeviceEventSeq, inherited + 1);
+    assert.equal(store.pendings.has(newOwner), false);
+    assert.equal(store.checkpoints.get(oldOwner)?.lastDeviceEventSeq, 4);
+    assert.equal(store.pendings.get(oldOwner)?.ack.device_event_seq, stillPending ? 5 : undefined);
+  });
+}
+
+test("换凭据：新 owner 自己已有 checkpoint 或 pending 时不 seed，旧凭据更大的序号不改写它", async () => {
+  for (const own of ["checkpoint", "pending"] as const) {
+    const store = new DeviceAckStore();
+    await leaveOwnerTrail(store, capability, 9, true);
+    const newOwner = await leaveOwnerTrail(
+      store, reattached, own === "checkpoint" ? 2 : 0, own === "pending");
+    const before = await store.snapshot(newOwner);
+
+    const delivery = await DurableAutopilotAckDelivery.create({
+      capability: reattached, store, transport: sentAcks([]),
+    });
+
+    assert.deepEqual(store.seedCalls, [], own);
+    assert.equal(delivery.initialDeviceEventSeq, own === "checkpoint" ? 2 : 0, own);
+    assert.deepEqual(await store.snapshot(newOwner), before, own);
+  }
+});
+
+test("换凭据：只接本场次的序号；别的场次既不计入也不被改动，场次的第一张凭据照旧从 1 数", async () => {
+  const store = new DeviceAckStore();
+  const ours = await leaveOwnerTrail(store, capability, 4, false);
+  const theirs = await leaveOwnerTrail(store, otherSession, 30, true);
+  const fresh: DeviceCapabilityRecord = {
+    capability: "v".repeat(43), sessionId: "S-ACK-FRESH", expiresAt: capability.expiresAt,
+  };
+
+  const here = await DurableAutopilotAckDelivery.create({
+    capability: reattached, store, transport: sentAcks([]),
+  });
+  const there = await DurableAutopilotAckDelivery.create({
+    capability: { ...otherSession, capability: "w".repeat(43) }, store, transport: sentAcks([]),
+  });
+  const firstSent: AutopilotAck[] = [];
+  const first = await DurableAutopilotAckDelivery.create({
+    capability: fresh, store, transport: sentAcks(firstSent),
+  });
+
+  assert.equal(here.initialDeviceEventSeq, 4);
+  assert.equal(there.initialDeviceEventSeq, 31);
+  assert.equal(first.initialDeviceEventSeq, 0);
+  assert.equal(store.checkpoints.has(await fingerprintAutopilotCapability(fresh)), false);
+  await first.send(question(), 0, { ack_type: "tts_started" });
+  assert.deepEqual(firstSent.map((ack) => ack.device_event_seq), [1]);
+  assert.equal(store.checkpoints.get(ours)?.lastDeviceEventSeq, 4);
+  assert.equal(store.checkpoints.get(theirs)?.lastDeviceEventSeq, 30);
+  assert.equal(store.pendings.get(theirs)?.ack.device_event_seq, 31);
 });
