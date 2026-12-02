@@ -11,8 +11,18 @@ import {
   storedAudioBlob,
   TerminalOutboxIntegrityError,
 } from "./blobStore.ts";
-import { createAutopilotAckEnvelope } from "../patient/autopilotAckOutbox.ts";
-import { buildAutopilotAck, type NextCommandProjection } from "../patient/autopilotProtocol.ts";
+import { DurableAutopilotAckDelivery } from "../patient/autopilotAckDelivery.ts";
+import {
+  createAutopilotAckCheckpoint,
+  createAutopilotAckEnvelope,
+  fingerprintAutopilotCapability,
+} from "../patient/autopilotAckOutbox.ts";
+import {
+  buildAutopilotAck,
+  type AutopilotAck,
+  type NextCommandProjection,
+} from "../patient/autopilotProtocol.ts";
+import type { DeviceCapabilityRecord } from "../security/deviceCapability.ts";
 
 // Node 没有 IndexedDB，也不引 fake-indexeddb 依赖：这里只模拟 blobStore 用到的那一小截语义
 // ——事务串行、请求出错或 abort() 整体回滚、写入走结构化克隆；refuseBlobs 复现 WebKit
@@ -361,3 +371,159 @@ test("unknown stored shapes never yield the recorded bytes and stay fail-closed"
     assert.equal(rows(idb, "outbox").size, 1);
   }
 });
+
+// ---------------- 换凭据（re-attach）后新 owner 的 ACK 序号种子：真 blobStore 事务 ----------------
+
+const SEED_SESSION = "S-ACK-SEED";
+const OLD_ACK_CAPABILITY: DeviceCapabilityRecord = {
+  capability: "o".repeat(43), sessionId: SEED_SESSION, expiresAt: "2027-07-19T12:00:00Z",
+};
+const NEW_ACK_CAPABILITY: DeviceCapabilityRecord = { ...OLD_ACK_CAPABILITY, capability: "n".repeat(43) };
+
+function seedQuestion(): NextCommandProjection {
+  return {
+    schema_version: 1, command_key: "cmd-seed-question-0001", command_seq: 1, kind: "tts",
+    state: "pending", command_revision: 0, control_generation: 2, runner_generation: 2,
+    item_ref: "itm-0001", turn_seq: 1, attempt_seq: 1, prompt_level: 0,
+    payload: { speech_key: "wk2.01.question", speech_text: "请说出图片中的物品。", purpose: "question" },
+  };
+}
+
+function startedTransport(sent: AutopilotAck[], gate?: Promise<void>) {
+  return {
+    next: async () => null,
+    ack: async (_sid: string, _key: string, ack: AutopilotAck) => {
+      sent.push(ack);
+      if (gate) await gate;
+      return {
+        scope_key: "p0a_sim_first_single_v1", ack_idempotency_key: ack.idempotency_key,
+        ack_type: ack.ack_type, replayed: false, command_state: "started", command_revision: 1,
+        status: "waiting_tts", state_revision: 2,
+        command: { ...seedQuestion(), state: "started", command_revision: 1 },
+      };
+    },
+  };
+}
+
+/** 旧凭据在本场留下的痕迹：checkpoint 收口在 lastSeq，还挂着一条没收口的 lastSeq+1。 */
+async function leaveOldAckTrail(
+  idb: FakeIndexedDb, record: DeviceCapabilityRecord, lastSeq: number,
+): Promise<string> {
+  await blobStore.outboxEntries();   // 走真实 open() 建库
+  const ownerKey = await fingerprintAutopilotCapability(record);
+  const command = seedQuestion();
+  rows(idb, "autopilot-ack-state").set(ownerKey, createAutopilotAckCheckpoint({
+    ownerKey, sessionId: record.sessionId, lastDeviceEventSeq: lastSeq, nowMs: 1,
+  }));
+  rows(idb, "autopilot-acks").set(ownerKey, createAutopilotAckEnvelope({
+    ownerKey, sessionId: record.sessionId, command, nowMs: 1,
+    ack: buildAutopilotAck(command, lastSeq,
+      `ack:tts_started:${lastSeq + 1}:00000000-0000-4000-8000-0000000000bb`,
+      { ack_type: "tts_started" }),
+  }));
+  return ownerKey;
+}
+
+function ackRow(idb: FakeIndexedDb, store: string, ownerKey: string): Record<string, unknown> | undefined {
+  return rows(idb, store).get(ownerKey) as Record<string, unknown> | undefined;
+}
+
+async function untilSent(sent: AutopilotAck[]): Promise<void> {
+  while (sent.length === 0) await new Promise((resolve) => setTimeout(resolve));
+}
+
+test("换凭据后新凭据的第一条 ACK 接在旧凭据 checkpoint 与未收口 pending 之后（真 IndexedDB 事务）", async () => {
+  const idb = install();
+  const oldOwner = await leaveOldAckTrail(idb, OLD_ACK_CAPABILITY, 4);
+  const otherOwner = await leaveOldAckTrail(idb, {
+    ...OLD_ACK_CAPABILITY, capability: "q".repeat(43), sessionId: "S-ACK-SEED-OTHER",
+  }, 40);
+  const untouched = structuredClone([...rows(idb, "autopilot-acks")]);
+  const newOwner = await fingerprintAutopilotCapability(NEW_ACK_CAPABILITY);
+  const sent: AutopilotAck[] = [];
+
+  const delivery = await DurableAutopilotAckDelivery.create({
+    capability: NEW_ACK_CAPABILITY, transport: startedTransport(sent),
+  });
+
+  assert.equal(delivery.initialDeviceEventSeq, 5);
+  const { updatedAtMs: _updatedAtMs, ...seeded } = ackRow(idb, "autopilot-ack-state", newOwner) ?? {};
+  assert.deepEqual(seeded, {
+    schemaVersion: 2, ownerKey: newOwner, sessionId: SEED_SESSION, lastDeviceEventSeq: 5, latch: null,
+  });
+  assert.equal(await delivery.drainPending(), null);
+  await delivery.send(seedQuestion(), 5, { ack_type: "tts_started" });
+  assert.deepEqual(sent.map((ack) => ack.device_event_seq), [6]);
+  assert.equal(ackRow(idb, "autopilot-ack-state", newOwner)?.lastDeviceEventSeq, 6);
+  assert.equal(rows(idb, "autopilot-acks").has(newOwner), false);
+  // 旧凭据与别的场次的痕迹一字不动。
+  assert.deepEqual([...rows(idb, "autopilot-acks")], untouched);
+  assert.equal(ackRow(idb, "autopilot-ack-state", oldOwner)?.lastDeviceEventSeq, 4);
+  assert.equal(ackRow(idb, "autopilot-ack-state", otherOwner)?.lastDeviceEventSeq, 40);
+  assert.equal(idb.openConnections, 0);
+});
+
+for (const tabBSeedsAfter of ["seed", "stage"] as const) {
+  test(`同一张新凭据两个页签并发建立：B 的 seed 落在 A 的${tabBSeedsAfter === "seed" ? " seed " : "首条 stage "}之后，不改写 A、不重号（真 IndexedDB 事务）`, async () => {
+    const idb = install();
+    await leaveOldAckTrail(idb, OLD_ACK_CAPABILITY, 4);
+    const newOwner = await fingerprintAutopilotCapability(NEW_ACK_CAPABILITY);
+    // 页签 B：只读快照照常读到空 owner，随后那次 seed 被扣住，等页签 A 走到指定位置。
+    let releaseSeedB!: () => void;
+    const seedGateB = new Promise<void>((resolve) => { releaseSeedB = resolve; });
+    let snapshotReadB!: () => void;
+    const snapshotSeenB = new Promise<void>((resolve) => { snapshotReadB = resolve; });
+    const tabB = DurableAutopilotAckDelivery.create({
+      capability: NEW_ACK_CAPABILITY,
+      transport: startedTransport([]),
+      store: {
+        snapshot: async (ownerKey, sessionId) => {
+          const snapshot = await blobStore.autopilotAckSnapshot(ownerKey, sessionId);
+          snapshotReadB();
+          return snapshot;
+        },
+        seed: async (ownerKey, sessionId) => {
+          await seedGateB;
+          return blobStore.seedAutopilotAckOwner(ownerKey, sessionId);
+        },
+        stage: (entry) => blobStore.stageAutopilotAck(entry),
+        stageRecordStoppedAndCompleteAudio: (entry) =>
+          blobStore.stageRecordStoppedAckAndCompleteAudio(entry),
+        complete: (entry) => blobStore.completeAutopilotAck(entry),
+      },
+    });
+    await snapshotSeenB;
+
+    let releaseTransportA!: () => void;
+    const transportGateA = new Promise<void>((resolve) => { releaseTransportA = resolve; });
+    const sentA: AutopilotAck[] = [];
+    const tabA = await DurableAutopilotAckDelivery.create({
+      capability: NEW_ACK_CAPABILITY, transport: startedTransport(sentA, transportGateA),
+    });
+    assert.equal(tabA.initialDeviceEventSeq, 5);
+    let sendingA: Promise<AutopilotAck> | null = null;
+    if (tabBSeedsAfter === "stage") {
+      sendingA = tabA.send(seedQuestion(), 5, { ack_type: "tts_started" });
+      await untilSent(sentA);   // transport 只在 durable stage 证明之后才会被调用
+    }
+    releaseSeedB();
+    const b = await tabB;
+    assert.equal(b.initialDeviceEventSeq, 5);
+    assert.equal(ackRow(idb, "autopilot-ack-state", newOwner)?.lastDeviceEventSeq, 5);
+    if (sendingA === null) {
+      sendingA = tabA.send(seedQuestion(), 5, { ack_type: "tts_started" });
+      await untilSent(sentA);
+    }
+    // A 已经占了 6 号：B 不许再给 6 号造第二条事实，A 那条 envelope 原样留着。
+    await assert.rejects(b.send(seedQuestion(), 5, { ack_type: "tts_started" }));
+    const pendingA = ackRow(idb, "autopilot-acks", newOwner)?.ack as AutopilotAck | undefined;
+    assert.equal(pendingA?.idempotency_key, sentA[0]?.idempotency_key);
+
+    releaseTransportA();
+    await sendingA;
+    assert.deepEqual(sentA.map((ack) => ack.device_event_seq), [6]);
+    assert.equal(ackRow(idb, "autopilot-ack-state", newOwner)?.lastDeviceEventSeq, 6);
+    assert.equal(rows(idb, "autopilot-acks").has(newOwner), false);
+    assert.equal(idb.openConnections, 0);
+  });
+}

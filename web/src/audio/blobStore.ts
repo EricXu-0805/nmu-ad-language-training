@@ -16,6 +16,7 @@ import {
   parseAutopilotAckCheckpoint,
   parseAutopilotAckEnvelope,
   sameAutopilotAckEnvelope,
+  seedAutopilotAckCheckpoint,
   type AutopilotAckCheckpoint,
   type AutopilotAckEnvelope,
 } from "../patient/autopilotAckOutbox.ts";
@@ -132,6 +133,23 @@ export function planTerminalOutboxDiscard(input: {
     throw new TerminalOutboxIntegrityError("终态录音 Blob 在处置前已变化");
   }
   return "discarded";
+}
+
+function parseAckOwnerSnapshot(
+  ownerKey: string,
+  sessionId: string,
+  pendingRaw: unknown,
+  checkpointRaw: unknown,
+): AutopilotAckStorageSnapshot {
+  const pending = pendingRaw === undefined ? null : parseAutopilotAckEnvelope(pendingRaw);
+  const checkpoint = checkpointRaw === undefined
+    ? null : parseAutopilotAckCheckpoint(checkpointRaw);
+  if ((pending && (pending.ownerKey !== ownerKey || pending.sessionId !== sessionId))
+      || (checkpoint
+        && (checkpoint.ownerKey !== ownerKey || checkpoint.sessionId !== sessionId))) {
+    throw new Error("自动驾驶 ACK 所有权摘要与场次不一致");
+  }
+  return { pending, checkpoint };
 }
 
 function open(): Promise<IDBDatabase> {
@@ -503,15 +521,7 @@ export const blobStore = {
       transaction.oncomplete = () => {
         db.close();
         try {
-          const pending = pendingRaw === undefined ? null : parseAutopilotAckEnvelope(pendingRaw);
-          const checkpoint = checkpointRaw === undefined
-            ? null : parseAutopilotAckCheckpoint(checkpointRaw);
-          if ((pending && (pending.ownerKey !== ownerKey || pending.sessionId !== sessionId))
-              || (checkpoint
-                && (checkpoint.ownerKey !== ownerKey || checkpoint.sessionId !== sessionId))) {
-            throw new Error("自动驾驶 ACK 所有权摘要与场次不一致");
-          }
-          resolve({ pending, checkpoint });
+          resolve(parseAckOwnerSnapshot(ownerKey, sessionId, pendingRaw, checkpointRaw));
         } catch (error) { reject(error); }
       };
       transaction.onabort = () => {
@@ -519,6 +529,62 @@ export const blobStore = {
         reject(validationError ?? transaction.error ?? new Error("ACK outbox 读取事务中止"));
       };
       transaction.onerror = () => { validationError = transaction.error; };
+    })),
+
+  /**
+   * 换凭据后新 owner 第一次建立：读 owner、扫同场次、写种子在同一个 readwrite 事务里。
+   * 另一页签已经建立了这个 owner（哪怕已暂存首条 ACK）就一字不写、原样交回；拿同场次
+   * 最大值去覆盖它的 checkpoint，那条已暂存的 pending 就不再是 checkpoint + 1，永远完成不了。
+   */
+  seedAutopilotAckOwner: (
+    ownerKey: string,
+    sessionId: string,
+  ): Promise<AutopilotAckStorageSnapshot> =>
+    open().then((db) => new Promise<AutopilotAckStorageSnapshot>((resolve, reject) => {
+      const transaction = db.transaction(
+        [AUTOPILOT_ACK_STORE, AUTOPILOT_ACK_STATE_STORE], "readwrite");
+      const pendingStore = transaction.objectStore(AUTOPILOT_ACK_STORE);
+      const checkpointStore = transaction.objectStore(AUTOPILOT_ACK_STATE_STORE);
+      const pendingRequest = pendingStore.get(ownerKey);
+      const checkpointRequest = checkpointStore.get(ownerKey);
+      const pendingsRequest = pendingStore.getAll();
+      const checkpointsRequest = checkpointStore.getAll();
+      let result: AutopilotAckStorageSnapshot;
+      let ready = 0;
+      let integrityError: unknown = null;
+      const decide = () => {
+        ready += 1;
+        if (ready !== 4) return;
+        try {
+          const owner = parseAckOwnerSnapshot(
+            ownerKey, sessionId, pendingRequest.result, checkpointRequest.result);
+          if (owner.pending || owner.checkpoint) {
+            result = owner;
+            return;
+          }
+          const checkpoint = seedAutopilotAckCheckpoint({
+            ownerKey,
+            sessionId,
+            checkpoints: checkpointsRequest.result,
+            pendings: pendingsRequest.result,
+          });
+          if (checkpoint) checkpointStore.add(checkpoint);
+          result = { pending: null, checkpoint };
+        } catch (error) {
+          integrityError = error;
+          transaction.abort();
+        }
+      };
+      pendingRequest.onsuccess = decide;
+      checkpointRequest.onsuccess = decide;
+      pendingsRequest.onsuccess = decide;
+      checkpointsRequest.onsuccess = decide;
+      transaction.oncomplete = () => { db.close(); resolve(result); };
+      transaction.onabort = () => {
+        db.close();
+        reject(integrityError ?? transaction.error ?? new Error("ACK checkpoint 种子事务中止"));
+      };
+      transaction.onerror = () => { /* onabort 统一返回 */ };
     })),
 
   /** Persist an immutable exact ACK before any network write. */

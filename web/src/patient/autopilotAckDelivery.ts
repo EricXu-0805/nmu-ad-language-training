@@ -118,6 +118,8 @@ export function parseAutopilotAckReceipt(
 
 export interface AutopilotAckStore {
   snapshot(ownerKey: string, sessionId: string): Promise<AutopilotAckStorageSnapshot>;
+  /** 空 owner 原子接上本机同场次已用过的最大序号；owner 已非空则原样交回、不写。 */
+  seed(ownerKey: string, sessionId: string): Promise<AutopilotAckStorageSnapshot>;
   stage(entry: AutopilotAckEnvelope): Promise<void>;
   stageRecordStoppedAndCompleteAudio(entry: AutopilotAckEnvelope): Promise<void>;
   complete(entry: AutopilotAckEnvelope): Promise<void>;
@@ -125,6 +127,7 @@ export interface AutopilotAckStore {
 
 const indexedDbAckStore: AutopilotAckStore = {
   snapshot: (ownerKey, sessionId) => blobStore.autopilotAckSnapshot(ownerKey, sessionId),
+  seed: (ownerKey, sessionId) => blobStore.seedAutopilotAckOwner(ownerKey, sessionId),
   stage: (entry) => blobStore.stageAutopilotAck(entry),
   stageRecordStoppedAndCompleteAudio: (entry) =>
     blobStore.stageRecordStoppedAckAndCompleteAudio(entry),
@@ -230,7 +233,12 @@ export class DurableAutopilotAckDelivery implements AutopilotAckDelivery {
   }): Promise<DurableAutopilotAckDelivery> {
     const ownerKey = await fingerprintAutopilotCapability(input.capability);
     const store = input.store ?? indexedDbAckStore;
-    const snapshot = await store.snapshot(ownerKey, input.capability.sessionId);
+    let snapshot = await store.snapshot(ownerKey, input.capability.sessionId);
+    if (snapshot.pending === null && snapshot.checkpoint === null) {
+      // 同一台平板换凭据后 owner 是新的，序号若从 1 重数，会撞上旧凭据在本场用过的号：
+      // 服务器按 (场次, 设备, 序号) 判重放，409 autopilot_ack_conflict，pending 永远收不了口。
+      snapshot = await store.seed(ownerKey, input.capability.sessionId);
+    }
     return new DurableAutopilotAckDelivery(
       ownerKey,
       input.capability.sessionId,

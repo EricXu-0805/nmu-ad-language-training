@@ -240,6 +240,57 @@ export function nextAutopilotAckCheckpoint(
   });
 }
 
+function sameSessionRow<T extends { sessionId: string }>(
+  value: unknown,
+  sessionId: string,
+  parse: (value: unknown) => T,
+): T | null {
+  try {
+    const row = parse(value);
+    return row.sessionId === sessionId ? row : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 换凭据（re-attach）后新 owner 第一次建立时的 checkpoint 种子。
+ *
+ * 服务器按 (session, device_id_hash, device_event_seq) 判重放，同一台设备换凭据
+ * device_id_hash 不变；新 owner 若从 1 重数，第一条 ACK 就撞上旧凭据在本场用过的号，
+ * 409 autopilot_ack_conflict，pending 永远收不了口。所以接在本机同场次全部 checkpoint
+ * 与 pending 的最大序号上：pending 也算，它可能已经送达、只是收据丢了。latch 不继承，
+ * 它只挡旧凭据那条命令的同代际重发。
+ *
+ * 解析不了的行不参与：这里取的只是序号下限，不是要重放的事实；为一行坏数据让新凭据
+ * 建不起来，比少算一号（与修复前同样的 409）更糟。没有可接续的序号返回 null，不写。
+ */
+export function seedAutopilotAckCheckpoint(input: {
+  ownerKey: string;
+  sessionId: string;
+  checkpoints: readonly unknown[];
+  pendings: readonly unknown[];
+  nowMs?: number;
+}): AutopilotAckCheckpoint | null {
+  let lastDeviceEventSeq = 0;
+  for (const value of input.checkpoints) {
+    const row = sameSessionRow(value, input.sessionId, parseAutopilotAckCheckpoint);
+    if (row) lastDeviceEventSeq = Math.max(lastDeviceEventSeq, row.lastDeviceEventSeq);
+  }
+  for (const value of input.pendings) {
+    const row = sameSessionRow(value, input.sessionId, parseAutopilotAckEnvelope);
+    if (row) lastDeviceEventSeq = Math.max(lastDeviceEventSeq, row.ack.device_event_seq);
+  }
+  if (lastDeviceEventSeq === 0) return null;
+  return createAutopilotAckCheckpoint({
+    ownerKey: input.ownerKey,
+    sessionId: input.sessionId,
+    lastDeviceEventSeq,
+    latch: null,
+    nowMs: input.nowMs,
+  });
+}
+
 export function sameAutopilotAckEnvelope(
   leftValue: unknown,
   rightValue: unknown,
