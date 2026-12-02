@@ -1173,16 +1173,39 @@ def test_unprovable_fail_closed_worker_control_pause_is_not_counted(
             2 if tamper == "duplicate_boundary" else 1)
 
 
+def _rotation_proof(from_status: str) -> dict[str, object]:
+    """换设备暂停:09-17 运行中被围栏(running→paused),12-02 起暂停中重配对(paused→paused)。"""
+    return {
+        "event_type": "pause",
+        "actor_type": "system",
+        "actor_id": None,
+        "reason_code": "autopilot_device_rotated",
+        "from_status": from_status,
+        "to_status": "paused",
+        "payload_json": autopilot_ledger.encode_control_event_payload(
+            "pause", {
+                "reason_code": "autopilot_device_rotated",
+                "source": "device_rotation",
+            }),
+    }
+
+
 @pytest.mark.parametrize("proof_kind", [
     "drain_complete",
     "device_failure",
     "scope_complete",
+    "device_rotation_running",
+    "device_rotation_paused",
 ])
 def test_takeover_requires_and_accepts_exact_adjacent_safe_proof(
         quality_env, proof_kind):
     command_id = 73
     status = "scope_completed" if proof_kind == "scope_complete" else "paused"
-    if proof_kind == "drain_complete":
+    if proof_kind == "device_rotation_running":
+        proof = _rotation_proof("waiting_recording")
+    elif proof_kind == "device_rotation_paused":
+        proof = _rotation_proof("paused")
+    elif proof_kind == "drain_complete":
         proof = {
             "event_type": "drain_complete",
             "actor_type": "device",
@@ -1229,6 +1252,8 @@ def test_takeover_requires_and_accepts_exact_adjacent_safe_proof(
                     "drain_complete": "device-drain",
                     "device_failure": "device-failure",
                     "scope_complete": "scope-complete",
+                    "device_rotation_running": "device-rotation-pause",
+                    "device_rotation_paused": "device-rotation-pause",
                 }[proof_kind],
                 f"quality-proof-{proof_kind}",
             ),
@@ -1353,6 +1378,103 @@ def test_unprovable_takeover_is_not_counted(quality_env, tamper):
     assert row["operational"]["researcher_takeover_count"] == 0
     assert row["diagnostics"]["reason_counts"][
         "structural_invalid_evidence_records"] == 1
+
+
+@pytest.mark.parametrize("tamper", [
+    "researcher_actor",
+    "foreign_source",
+    "foreign_key_prefix",
+    "terminal_from_status",
+])
+def test_unprovable_rotation_takeover_is_not_counted(quality_env, tamper):
+    proof = _rotation_proof(
+        "scope_completed" if tamper == "terminal_from_status" else "paused")
+    if tamper == "researcher_actor":
+        proof.update(actor_type="researcher", actor_id="RESEARCH-A")
+    elif tamper == "foreign_source":
+        proof["payload_json"] = autopilot_ledger.encode_control_event_payload(
+            "pause", {
+                "reason_code": "autopilot_device_rotated",
+                "source": "account_pause_endpoint",
+            })
+    with Session(quality_env.engine) as session:
+        _seed_patient(session, "P-ROTATION-FORGED", simulation=True)
+        _seed_session(
+            session, "S-ROTATION-FORGED", "P-ROTATION-FORGED",
+            trainer_id="RESEARCH-A", simulation=True, week_no=2)
+        session.add(AutopilotControlEvent(
+            idempotency_key=_derived_control_key(
+                "device-drain" if tamper == "foreign_key_prefix"
+                else "device-rotation-pause",
+                "quality-rotation-forged-0001"),
+            session_id="S-ROTATION-FORGED",
+            event_seq=1,
+            scope_key="p0a_sim_first_single_v1",
+            control_generation=1,
+            runner_generation=1,
+            command_id=73,
+            from_mode="autonomous",
+            to_mode="autonomous",
+            **proof,
+        ))
+        session.add(AutopilotControlEvent(
+            idempotency_key="quality-takeover-rotation-forged-0001",
+            session_id="S-ROTATION-FORGED",
+            event_seq=2,
+            event_type="takeover",
+            scope_key="p0a_sim_first_single_v1",
+            control_generation=1,
+            runner_generation=1,
+            command_id=73,
+            actor_type="researcher",
+            actor_id="RESEARCH-A",
+            reason_code="researcher_explicit_takeover",
+            from_mode="autonomous",
+            to_mode="manual",
+            from_status="paused",
+            to_status="paused",
+            payload_json=autopilot_ledger.encode_control_event_payload(
+                "takeover", {
+                    "reason_code": "researcher_explicit_takeover",
+                    "source": "account_takeover_endpoint",
+                    "expected_revision": 3,
+                }),
+        ))
+        session.commit()
+
+    row = _quality(_client("admin")).json()["rows"][0]
+    assert row["operational"]["researcher_takeover_count"] == 0
+    assert row["diagnostics"]["reason_counts"][
+        "structural_invalid_evidence_records"] == 1
+
+
+def test_paused_rotation_pause_alone_is_not_structural_invalid_evidence(quality_env):
+    """暂停中重配对记下的 paused→paused 系统暂停本身不是畸形证据,也不算接管或技术暂停。"""
+    with Session(quality_env.engine) as session:
+        _seed_patient(session, "P-ROTATION-ONLY", simulation=True)
+        _seed_session(
+            session, "S-ROTATION-ONLY", "P-ROTATION-ONLY",
+            trainer_id="RESEARCH-A", simulation=True, week_no=2)
+        session.add(AutopilotControlEvent(
+            idempotency_key=_derived_control_key(
+                "device-rotation-pause", "quality-rotation-only-0001"),
+            session_id="S-ROTATION-ONLY",
+            event_seq=1,
+            scope_key="p0a_sim_first_single_v1",
+            control_generation=1,
+            runner_generation=1,
+            command_id=73,
+            from_mode="autonomous",
+            to_mode="autonomous",
+            **_rotation_proof("paused"),
+        ))
+        session.commit()
+
+    row = _quality(_client("admin")).json()["rows"][0]
+    assert row["operational"]["researcher_takeover_count"] == 0
+    assert row["operational"]["technical_pause_count"] == 0
+    assert row["diagnostics"]["reason_counts"][
+        "structural_invalid_evidence_records"] == 0
 
 
 def test_bare_legacy_pause_and_takeover_events_are_not_authoritative(

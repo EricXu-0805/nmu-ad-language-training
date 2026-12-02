@@ -109,6 +109,8 @@ _DEVICE_FAILURE_EVENT_KEY_RE = re.compile(
     r"^device-failure-[0-9a-f]{64}$")
 _SCOPE_COMPLETE_EVENT_KEY_RE = re.compile(
     r"^scope-complete-[0-9a-f]{64}$")
+_DEVICE_ROTATION_EVENT_KEY_RE = re.compile(
+    r"^device-rotation-pause-[0-9a-f]{64}$")
 
 _COVERAGE_FIELDS = (
     "visible_sessions",
@@ -1758,6 +1760,28 @@ def _takeover_predecessor_valid(
             and isinstance(completed_seq, int)
             and not isinstance(completed_seq, bool)
             and completed_seq >= 1
+        )
+    if predecessor.event_type == "pause":
+        # Device rotation (autopilot_service._rotation_proves_media_terminal):
+        # a running scope fenced by a re-pair, or since 2026-12-02 a paused
+        # scope whose issued capability the re-pair revoked (paused -> paused).
+        # The revocation itself lives outside this ledger and is re-proved by
+        # the mutation path only.
+        return bool(
+            takeover.from_status == "paused"
+            and isinstance(predecessor.idempotency_key, str)
+            and _DEVICE_ROTATION_EVENT_KEY_RE.fullmatch(
+                predecessor.idempotency_key) is not None
+            and predecessor.actor_type == "system"
+            and predecessor.actor_id is None
+            and predecessor.reason_code == "autopilot_device_rotated"
+            and predecessor.from_status in {
+                "running", "waiting_tts", "waiting_recording",
+                "processing_attempt", "manual_draining", "paused"}
+            and payload == {
+                "reason_code": "autopilot_device_rotated",
+                "source": "device_rotation",
+            }
         )
     return False
 

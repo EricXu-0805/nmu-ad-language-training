@@ -16,8 +16,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlmodel import Session, select
 
-from app import (autopilot_ledger, autopilot_service, device_capability,
-                 patient_pairing, provider_readiness)
+from app import (ai_quality_service, autopilot_ledger, autopilot_service,
+                 device_capability, patient_pairing, provider_readiness)
 from app.models import (
     AttemptCaptureProcessing, AttemptEvent, AudioAssetRow, AudioCaptureReceipt,
     AutopilotControlEvent, InteractionEvent, LiveState, PatientDeviceCapability,
@@ -423,6 +423,36 @@ def test_pin_pair_of_a_different_device_during_an_undrained_pause_counts_as_rota
     assert taken.json()["mode"] == "manual"
     live = api_clients.anonymous.get("/live/state", headers=other_headers)
     assert live.status_code == 200, live.text
+
+
+@pytest.mark.parametrize("pause", ["running", "researcher", "patient"])
+def test_takeover_after_a_rotation_fact_is_a_valid_quality_takeover(
+        api_clients, monkeypatch, pause):
+    """AI 质量统计按控制账本复核接管前驱(ai_quality_service._takeover_predecessor_valid)。
+    09-17 运行中换设备(waiting_tts→paused)和暂停中重配对(paused→paused)之后的接管,
+    都必须记成有效接管,不能记成结构性无效证据。"""
+    _enable_p0a(monkeypatch)
+    assert _start(api_clients).status_code == 200
+    assert _device_next(api_clients) is not None
+    if pause == "running":
+        _pin_pair(api_clients)
+        _assert_rotation_fact(api_clients, from_status="waiting_tts")
+    else:
+        paused = (api_clients.account.post(f"/sessions/{SESSION_ID}/pause")
+                  if pause == "researcher" else _patient_pause(api_clients))
+        assert paused.status_code == 200, paused.text
+        _reattach_same_device(api_clients)
+        _assert_rotation_fact(api_clients)
+    taken = _takeover(api_clients, key=f"takeover-quality-{pause}-0001",
+                      expected_revision=_status(api_clients)["state_revision"])
+    assert taken.status_code == 200, taken.text
+
+    with Session(api_clients.engine) as session:
+        grouped = {
+            "control_events": list(session.exec(select(AutopilotControlEvent))),
+            "interactions": list(session.exec(select(InteractionEvent))),
+        }
+    assert ai_quality_service._valid_takeover_count(grouped) == (1, 0)
 
 
 def _assert_every_change_advances_revision(snapshots: list[dict]) -> None:
