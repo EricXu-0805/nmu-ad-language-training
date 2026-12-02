@@ -39,32 +39,27 @@ export function canStartAutopilotRunner(restored: AutopilotRuntimeState): boolea
 }
 
 /**
- * D5①:终态(paused/scope_completed)与 blocked 平静档是本次挂载的轮询死角——
- * 接管+研究者 resume 之后没有任何信号能把患者端从「我们先休息一下」解出来。
+ * D5①:终态(paused/scope_completed)与 blocked(平静、耗尽、告警三档)是本次
+ * 挂载的轮询死角——研究者 resume 之后没有任何信号能把患者端解出来。
  * 权威 live 通道的 session.paused 真→假下降沿是唯一可信的 resume 事实:
  * 此时恰好放行一次重探(走既有 probeEpoch 门,不建第二套执行器)。重探要么
  * 发现服务器仍持有(回到同一终态,无环),要么拿到 autopilot_not_active 走
- * 既有 stop-legacy 收口回到 live 游标平面。
- * 活跃 runner 自有轮询;blocked 告警档是设备侧判死,留给研究者处置,不自动醒。
+ * 既有 stop-legacy 收口回到 live 游标平面,要么仍被拒、落回 blocked。
+ * 活跃 runner 自有轮询;probing 已在探测,不重启在途探测。
  *
- * 例外一档:`blockedRetryExhausted`。它是累计 37.5 秒连不上服务器落进来的,
- * 也就是最纯粹的瞬时断网,而不是设备侧判死。原来这一档被两条自愈路同时排除,
- * 网络恢复后老人端就永远停在那里;屏上那句话还让人去「重新配对」,而重新配对
- * 会把「可能恢复」变成「一定不能恢复」。重探只是一次读:探得通回到 live 游标
- * 平面,探不通仍旧 fail-closed 停在原地,不放宽任何门禁。
+ * blocked 告警档也放行(2026-12-02 S2:12 次继续里 8 次老人端没发 /next,全停在
+ * 告警档)。研究者点「继续」本身就是处置,服务器只在已有收麦或终止证明时才接受
+ * resume;重探只是一次读,不放宽任何开麦门禁,条件仍不成立就 fail-closed 停在原地。
  */
 export function shouldReprobeAfterServerResume(input: {
   previousServerPaused: boolean;
   serverPaused: boolean;
   mode: PatientAutopilotMode;
   runtimePhase: AutopilotRuntimePhase | null;
-  blockedCalm: boolean;
-  blockedRetryExhausted: boolean;
 }): boolean {
   if (!input.previousServerPaused || input.serverPaused) return false;
   if (input.mode === "server") {
     return input.runtimePhase !== null && isAutopilotRuntimeTerminal(input.runtimePhase);
   }
-  return input.mode === "blocked"
-    && (input.blockedCalm === true || input.blockedRetryExhausted === true);
+  return input.mode === "blocked";
 }

@@ -47,3 +47,26 @@ test("drain receipt is revision-bound to either one mutation or an exact replay"
   assert.throws(() => assertExactDrainTransition(
     { state_revision: 2 }, { replayed: false, state_revision: 4 }), /状态转移/);
 });
+
+test("drain proof waits for a concurrent passive refusal but never inherits it", async () => {
+  const { ApiError } = await import("../apiResponse.ts");
+  const fence = new AutopilotExecutionFence();
+  const inactive = new ApiError(409, "P0a 要求显式 active 的场次运行状态",
+    { code: "autopilot_runtime_inactive", message: "P0a 要求显式 active 的场次运行状态" },
+    "nested-detail");
+  let refuse!: (error: unknown) => void;
+  const passiveRun = fence.runPassive(
+    () => new Promise<void>((_resolve, reject) => { refuse = reject; }));
+  const events: string[] = [];
+  const drain = acknowledgeDrainAfterShutdown({
+    fence,
+    shutdown: null,
+    acknowledge: async () => { events.push("server-drain-proof"); },
+  });
+  for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
+  assert.deepEqual(events, []);
+  refuse(inactive);
+  await assert.rejects(passiveRun, (error) => error === inactive);
+  await drain;
+  assert.deepEqual(events, ["server-drain-proof"]);
+});

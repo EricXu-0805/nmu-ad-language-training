@@ -465,8 +465,8 @@ export function usePatientAutopilot(input: {
     // 而那正是这一档唯一的自愈路。
   }, [wakeNonce, visibleMode, probeKey, resolvedProbeKey, blockedRetryExhausted]);
 
-  // D5①:owner load 落到 paused/scope_completed(或 blocked 平静档)后本次挂载
-  // 再无轮询——接管+研究者 resume 之后患者端会永远停在「我们先休息一下」。
+  // D5①:owner load 落到 paused/scope_completed(或任一 blocked 档)后本次挂载
+  // 再无轮询——研究者 resume 之后患者端会永远停在原地。
   // 权威 session.paused 真→假下降沿恰好放行一次重探,走同一个 probeEpoch 门:
   // 服务器仍持有则回到同一终态(无环);已释放则 autopilot_not_active 走既有
   // stop-legacy 收口,回到 live 游标平面继续人工流程。
@@ -479,12 +479,10 @@ export function usePatientAutopilot(input: {
       serverPaused: input.serverPaused,
       mode: visibleMode,
       runtimePhase: serverContextRef.current?.runtime.phase ?? null,
-      blockedCalm,
-      blockedRetryExhausted,
     })) {
       setProbeEpoch((value) => value + 1);
     }
-  }, [input.serverPaused, visibleMode, blockedCalm, blockedRetryExhausted]);
+  }, [input.serverPaused, visibleMode]);
 
   // 每个 owner generation 恰好装一次页面事件监听，owner 一换就按序摘掉。
   // 摘监听本身不是失败：普通的 session/gate/所有权变化走各自的 shutdown。

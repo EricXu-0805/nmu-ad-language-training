@@ -32,10 +32,9 @@ export class AutopilotExecutionFence {
       await this.waitForShutdowns();
       return operation();
     })();
-    const current = task.then(() => undefined);
-    // Keep rejection observable to a concurrent waiter while also preventing an
-    // unhandled tail when this caller is the only observer.
-    void current.catch(() => undefined);
+    // Settle marker only: a refusal belongs to this caller, never to a queued
+    // drain proof, server exit or the next passive operation.
+    const current = task.then(() => undefined, () => undefined);
     this.passive = current;
     try {
       return await task;

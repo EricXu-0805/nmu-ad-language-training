@@ -147,7 +147,7 @@ test("源码接线守卫：usePatientAutopilot 确实调用了 bootstrap/should-
 
 // ---------------- D5①:服务端 resume 事实要能解开终态死角 ----------------
 
-test("D5①:session.paused 真→假的权威下降沿,在 server-终态或 blocked-平静档时恰好放行一次重探", () => {
+test("D5①:session.paused 真→假的权威下降沿,在 server-终态或任一 blocked 档时恰好放行一次重探", () => {
   // 病根:一次 owner load 落到 paused 后,本次挂载再无任何轮询——接管+resume
   // 之后患者端永远停在「我们先休息一下」。resume 下降沿是唯一的权威解锁信号。
   const base = {
@@ -155,28 +155,24 @@ test("D5①:session.paused 真→假的权威下降沿,在 server-终态或 bloc
     serverPaused: false,
     mode: "server" as const,
     runtimePhase: "paused" as const,
-    blockedCalm: false,
-    blockedRetryExhausted: false,
   };
   assert.equal(shouldReprobeAfterServerResume(base), true);
   assert.equal(shouldReprobeAfterServerResume({
     ...base, runtimePhase: "scope_completed",
   }), true);
-  // blocked 平静档(runtime 被服务器收走)同样等这次 resume 醒来。
   assert.equal(shouldReprobeAfterServerResume({
-    ...base, mode: "blocked", runtimePhase: null, blockedCalm: true,
+    ...base, mode: "blocked", runtimePhase: null,
   }), true);
   // 非下降沿不放行:一直暂停/一直活跃都不是 resume 事实。
   assert.equal(shouldReprobeAfterServerResume({ ...base, previousServerPaused: false }), false);
   assert.equal(shouldReprobeAfterServerResume({ ...base, serverPaused: true }), false);
+  assert.equal(shouldReprobeAfterServerResume({
+    ...base, mode: "blocked", runtimePhase: null, previousServerPaused: false,
+  }), false);
   // 活跃 server runner(非终态)自有轮询,不额外重探。
   assert.equal(shouldReprobeAfterServerResume({ ...base, runtimePhase: "recording" }), false);
   assert.equal(shouldReprobeAfterServerResume({ ...base, runtimePhase: null }), false);
-  // blocked 告警档(设备侧判死)必须留给研究者处置,不自动醒。
-  assert.equal(shouldReprobeAfterServerResume({
-    ...base, mode: "blocked", runtimePhase: null, blockedCalm: false,
-  }), false);
-  // legacy/probing 不需要:legacy 本来就跟 live 通道走,probing 已在探测。
+  // legacy 本来就跟 live 通道走;probing 已在探测,重启在途探测反而会先放 owner 锁。
   assert.equal(shouldReprobeAfterServerResume({ ...base, mode: "legacy" }), false);
   assert.equal(shouldReprobeAfterServerResume({ ...base, mode: "probing" }), false);
 });
@@ -193,32 +189,16 @@ test("D5① 源码接线守卫:usePatientAutopilot 用 serverPaused 下降沿消
   assert.match(shell, /serverPaused: session\?\.paused === true/);
 });
 
-// 「重试预算耗尽」是唯一没有自愈路径的 blocked,而它恰恰是最纯粹的瞬时断网:
-// 退避 1.5+3+6+12+15 = 37.5 秒累计连不上服务器就会落进来。网络 10 秒后恢复、
-// 服务端一切正常,控制台继续发唤醒,一次都消费不掉——老人端就这么停在那里。
-// 重探只是一次读:探得通就回到 live 游标平面,探不通仍然 fail-closed 停在原地。
-test("D5②:重试预算耗尽的 blocked 也放行一次重探——这是断网恢复唯一的自愈路", () => {
-  const base = {
+// 2026-12-02 S2:12 次「继续」里 8 次老人端一次 /autopilot/next 都没发。每一次都停在
+// blocked 告警档——#6 是收麦把别人的 409 判成告警,#19 起是换凭据后旧命令的
+// drain device mismatch。研究者点「继续」本身就是处置,服务器只在已有收麦或终止
+// 证明时才接受 resume;重探只是一次读,条件仍不成立就落回 blocked,fail-closed。
+test("D5③:blocked 告警档也等这次 resume 醒来——平静、耗尽、告警三档一视同仁", () => {
+  const edge = {
     previousServerPaused: true, serverPaused: false,
     mode: "blocked" as const, runtimePhase: null,
   };
-  assert.equal(shouldReprobeAfterServerResume(
-    { ...base, blockedCalm: false, blockedRetryExhausted: true }), true);
-  // 平静档照旧放行。
-  assert.equal(shouldReprobeAfterServerResume(
-    { ...base, blockedCalm: true, blockedRetryExhausted: false }), true);
-  // 既不平静也没耗尽 = 设备侧判死的告警档,仍然留给研究者处置,不自动醒。
-  assert.equal(shouldReprobeAfterServerResume(
-    { ...base, blockedCalm: false, blockedRetryExhausted: false }), false);
-  // 下降沿这个前提不变:没有「暂停真→假」就不重探。
-  assert.equal(shouldReprobeAfterServerResume(
-    { ...base, previousServerPaused: false, blockedCalm: false,
-      blockedRetryExhausted: true }), false);
-});
-
-test("D5② 源码接线守卫:usePatientAutopilot 真的把 blockedRetryExhausted 喂进那个闸", () => {
-  const source = readFileSync(
-    new URL("./usePatientAutopilot.ts", import.meta.url), "utf8");
-  assert.match(source, /blockedRetryExhausted/);
-  assert.match(source, /shouldReprobeAfterServerResume\(\{[\s\S]{0,400}blockedRetryExhausted/);
+  assert.equal(shouldReprobeAfterServerResume(edge), true);
+  assert.equal(shouldReprobeAfterServerResume({ ...edge, previousServerPaused: false }), false);
+  assert.equal(shouldReprobeAfterServerResume({ ...edge, serverPaused: true }), false);
 });
