@@ -269,14 +269,24 @@ function pausedWithoutCommand(
   };
 }
 
+/** 人工平面（useVoxRecorder）的条目不带 autopilotStopReason；自动带练每条录音落盘前都带。 */
+function isSameSessionManualEntry(entry: AudioOutboxEntry, sessionId: string): boolean {
+  return entry.sessionId === sessionId && entry.autopilotStopReason === undefined;
+}
+
 /**
  * /next 说"当前没有命令"时，本机还得自己看一眼有没有没收口的录音。
  *
- * record_failed 第一次就发成功的话，ACK envelope 会被 complete 掉，但音频 outbox
- * 按设计仍然留着等人工处置。再刷新一次就既没有 pending ACK、服务器也还是 null——
- * 这时候恢复成 waiting_command 等于宣布"一切正常，继续轮询"，而本机那段录音还在。
- * 所以只要本会话还有待处置 outbox（或本机恢复状态根本读不出/非法），一律 hydrate
- * 成 paused：不开媒体、不上传。没有 exact ACK 就绝不伪造一条 record_failed。
+ * 读不出或非法的本机恢复状态，以及人工平面留下的本场次录音（要靠转人工补传），
+ * 一律 hydrate 成 paused：不开媒体、不上传，没有 exact ACK 就绝不伪造 record_failed。
+ *
+ * 自动带练的本场次条目不在这里判。record_failed 第一次就发成功时 ACK envelope 被
+ * complete、音频 outbox 留着，但同一步落下的终态失败 latch 让刷新在
+ * reconcileAutopilotTerminalLatch 就回到 paused，走不到这里。走到这里时 latch 为空
+ * 或已被严格新权威取代，这些条目只能是失败或被取代的旧命令的残留：服务器只投影
+ * current_command_id，旧命令不会再成为 started。它们与后面的录音共存；在这里判
+ * paused 的话，processing_attempt 期间 /next 恒为 null，被动轮询停、runner 不起，
+ * 服务器却还在跑。
  */
 async function hydrateIdleRuntime(
   sessionId: string,
@@ -293,7 +303,7 @@ async function hydrateIdleRuntime(
   if (snapshot.invalidBlobKeyCount > 0 || snapshot.legacyOrphans.length > 0) {
     return pausedWithoutCommand(lastDeviceEventSeq, "technical_failure");
   }
-  if (snapshot.entries.some((entry) => entry.sessionId === sessionId)) {
+  if (snapshot.entries.some((entry) => isSameSessionManualEntry(entry, sessionId))) {
     return pausedWithoutCommand(
       lastDeviceEventSeq, "inflight_command_recovery_required");
   }
@@ -341,7 +351,8 @@ export function reconcileAutopilotTerminalLatch(
  *    是过时证据，必须忽略，改用这次 /next 的新投影继续恢复。
  * 2. /next 给的是一条 started 录音命令 → 交给恢复链补 record_stopped 或
  *    同 revision 的 record_failed。
- * 3. /next 是 null 但本机还有待处置录音 → paused，不再开媒体。
+ * 3. /next 是 null 但本机恢复状态非法，或有人工平面的本场次录音 → paused，不再开
+ *    媒体。自动带练的本场次残留不算（见 hydrateIdleRuntime）。
  */
 export async function restoreAutopilotRuntimeAfterRefresh(
   ports: AutopilotRefreshPorts,

@@ -3,6 +3,11 @@ import test from "node:test";
 import type { AudioOutboxEntry } from "../audio/audioOutbox.ts";
 import { sha256Blob } from "../audio/audioUploadReceipt.ts";
 import type { AutopilotTerminalFailureLatch } from "./autopilotAckOutbox.ts";
+import {
+  canStartAutopilotRunner,
+  shouldBootstrapAutopilotRunner,
+  shouldSchedulePassiveAutopilotPoll,
+} from "./autopilotHookRuntimeGate.ts";
 import type { AutopilotAck, NextCommandProjection } from "./autopilotProtocol.ts";
 import {
   assertForeignRecordingSnapshot,
@@ -346,6 +351,23 @@ const NEXT_RAW_AUDIO_ID = "raw-next-command-0002";
 
 function leftoverRecoveryEntry(): AudioOutboxEntry {
   return { ...outboxEntry(3), rawAudioId: "raw-leftover-0001" };
+}
+
+/** 人工平面（useVoxRecorder）写的条目：不带 autopilotStopReason。 */
+function manualRecoveryEntry(sessionId = SESSION_ID): AudioOutboxEntry {
+  return {
+    schemaVersion: 1,
+    rawAudioId: "raw-manual-0001",
+    sessionId,
+    turnKey: "itm-0001#1",
+    containsDirectIdentifier: false,
+    durationSeconds: 3,
+    blobBytes: 4_096,
+    mimeType: "audio/webm",
+    phase: "captured",
+    createdAtMs: 1_000,
+    updatedAtMs: 1_000,
+  };
 }
 
 function intactBlob(): Blob {
@@ -828,10 +850,14 @@ test("B：同一次刷新里，durable latch 判定严格新权威时，过时�
   assert.deepEqual(harness.sent, []);
 });
 
-test("二次刷新：ACK 已 complete、服务器 null、outbox 仍在 → 仍然 paused", async () => {
+test("二次刷新：record_failed 已 complete、服务器 null、outbox 仍在 → 由持久 latch 保持 paused(record_failed)", async () => {
   // 第一次就发成功的 record_failed 会把 ACK envelope complete 掉，但音频 outbox
-  // 按设计保留。此时既没有 pending ACK，服务器也没有命令。
-  const harness = recoveryHarness(outboxEntry(18.4), { initialDeviceEventSeq: 7 });
+  // 按设计保留。此时既没有 pending ACK，服务器也没有命令；complete 同时落下的
+  // 终态失败 latch 才是这次暂停的证据，hydrate 根本走不到。
+  const latch = terminalLatch({
+    command: startedRecordCommand(), ackType: "record_failed", deviceEventSeq: 7 });
+  const harness = recoveryHarness(outboxEntry(18.4), {
+    initialDeviceEventSeq: 7, terminalFailureLatch: latch });
 
   const runtime = await restoreAutopilotRuntimeAfterRefresh({
     sessionId: SESSION_ID,
@@ -842,9 +868,9 @@ test("二次刷新：ACK 已 complete、服务器 null、outbox 仍在 → 仍�
   });
 
   assert.equal(runtime.phase, "paused");
-  assert.equal(runtime.pause_reason, "inflight_command_recovery_required");
-  // 没有 exact ACK 就不伪造 record_failed，也不再开媒体、不上传。
-  assert.equal(runtime.last_ack, null);
+  assert.equal(runtime.pause_reason, "record_failed");
+  assert.equal(runtime.command?.command_key, startedRecordCommand().command_key);
+  // 不伪造第二条回执，也不再开媒体、不上传。
   assert.deepEqual(harness.sent, []);
   assert.equal(harness.touchedAudio(), false);
   assert.ok(!harness.calls.includes("lease:acquire"));   // 麦克风租约都没碰
@@ -895,6 +921,86 @@ test("其它场次遗留的 outbox 不把本场次锁成暂停", async () => {
   });
 
   assert.equal(runtime.phase, "waiting_command");
+});
+
+// 12-02 复核：本场次残留与后面的录音共存之后，场次能跑进 processing_attempt，
+// 这段时间 /next 恒为 null。被动轮询、runner 启动、暂停再继续后的重探，以及
+// 补传成功后的那次再读，只要读到 null 都会进 hydrate。残留若在这里被判成
+// paused，被动轮询停、runner 不起，服务器却还在跑，控制台看不见。
+
+test("本场次自动带练残留 + /next=null（processing_attempt 空档）→ waiting_command，轮询与 runner 照常", async () => {
+  const leftover = leftoverRecoveryEntry();
+  const before = structuredClone(leftover);
+  const harness = recoveryHarness(leftover, { initialDeviceEventSeq: 7 });
+
+  const runtime = await restoreAutopilotRuntimeAfterRefresh({
+    sessionId: SESSION_ID,
+    next: async () => null,
+    delivery: harness.delivery,
+    deps: harness.deps,
+  });
+
+  assert.equal(runtime.phase, "waiting_command");
+  assert.equal(runtime.pause_reason, null);
+  assert.equal(runtime.last_device_event_seq, 7);
+  assert.equal(shouldSchedulePassiveAutopilotPoll(runtime.phase), true);
+  assert.equal(shouldBootstrapAutopilotRunner(runtime.phase), true);
+  assert.equal(canStartAutopilotRunner(runtime), true);
+  assert.deepEqual(harness.sent, []);
+  assert.equal(harness.touchedAudio(), false);
+  assert.ok(!harness.calls.includes("lease:acquire"));
+  assert.deepEqual(leftover, before);
+});
+
+test("本场次残留 + started 补传成功 + 再读 /next=null → waiting_command，残留原样保留", async () => {
+  const current = outboxEntry(14.2);
+  const leftover = leftoverRecoveryEntry();
+  const before = structuredClone(leftover);
+  const harness = recoveryHarness(null);
+  let entries = [leftover, current];
+  harness.deps.recoverySnapshot = async () => {
+    harness.calls.push("snapshot");
+    return { entries, invalidBlobKeyCount: 0, legacyOrphans: [] };
+  };
+  const finish = harness.deps.finish;
+  harness.deps.finish = async (command, entry, blob) => {
+    const facts = await finish(command, entry, blob);
+    // 生产里 record_stopped 的原子接管同时删掉这条 outbox。
+    entries = entries.filter((row) => row !== current);
+    return facts;
+  };
+  // record_stopped 与 processing_attempt 同一事务，处理在后台，再读几乎必然是 null。
+  const projections: Array<unknown | null> = [startedRecordCommand(), null];
+
+  const runtime = await restoreAutopilotRuntimeAfterRefresh({
+    sessionId: SESSION_ID,
+    next: async () => projections.shift() ?? null,
+    delivery: harness.delivery,
+    deps: harness.deps,
+  });
+
+  assert.equal(runtime.phase, "waiting_command");
+  assert.equal(runtime.pause_reason, null);
+  assert.deepEqual(harness.sent.map((row) => row.facts.ack_type), ["record_stopped"]);
+  assert.equal(harness.sent[0].facts.raw_audio_id, RAW_AUDIO_ID);
+  assert.deepEqual(entries, [leftover]);
+  assert.deepEqual(leftover, before);
+});
+
+test("人工平面（不带 autopilotStopReason）的本场次条目 + /next=null → 照旧 paused，等转人工处置", async () => {
+  const harness = recoveryHarness(manualRecoveryEntry(), { initialDeviceEventSeq: 7 });
+
+  const runtime = await restoreAutopilotRuntimeAfterRefresh({
+    sessionId: SESSION_ID,
+    next: async () => null,
+    delivery: harness.delivery,
+    deps: harness.deps,
+  });
+
+  assert.equal(runtime.phase, "paused");
+  assert.equal(runtime.pause_reason, "inflight_command_recovery_required");
+  assert.deepEqual(harness.sent, []);
+  assert.equal(harness.touchedAudio(), false);
 });
 
 test("刷新恢复：时长合规时照旧推进到服务器给的下一条命令", async () => {
