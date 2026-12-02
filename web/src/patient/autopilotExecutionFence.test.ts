@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { AutopilotExecutionFence } from "./autopilotExecutionFence.ts";
 
@@ -77,4 +78,11 @@ test("a refused passive operation stays with its own caller", async () => {
   assert.deepEqual(events, ["active-start"]);
   assert.equal(await nextPassive, "next");
   assert.equal(nextRan, true);
+});
+
+test("源码锚:this.passive 只是落地标记,不能是跟着被动操作一起 reject 的裸 task.then", () => {
+  const source = readFileSync(new URL("./autopilotExecutionFence.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /task\.then\(\(\) => undefined\)/);
+  assert.match(source, /const current = task\.then\(\(\) => undefined, \(\) => undefined\);/);
+  assert.match(source, /this\.passive = current;/);
 });
