@@ -380,10 +380,28 @@ test("开新麦前：本场次 raw id 不同的完整残留与新命令共存，
   const reads: string[] = [];
   await assertForeignRecordingSnapshot(
     { entries: [leftover], legacyOrphans: [], invalidBlobKeyCount: 0 },
+    SESSION_ID,
     NEXT_RAW_AUDIO_ID,
     async (rawId) => { reads.push(rawId); return intactBlob(); });
   assert.deepEqual(reads, [leftover.rawAudioId]);
   assert.deepEqual(leftover, before);
+});
+
+test("开新麦前：人工平面（不带 autopilotStopReason）的本场次条目照旧拒绝，别的场次的照旧核对后放行", async () => {
+  // 人工接管后上传失败、研究者切回 AI：这段人工回答得在本场转人工补传，自动带练不越过它。
+  const reads: string[] = [];
+  const readBlob = async (rawId: string) => { reads.push(rawId); return intactBlob(); };
+  await assert.rejects(
+    assertForeignRecordingSnapshot(
+      { entries: [manualRecoveryEntry()], legacyOrphans: [], invalidBlobKeyCount: 0 },
+      SESSION_ID, NEXT_RAW_AUDIO_ID, readBlob),
+    /本机存在待恢复录音，禁止覆盖开新麦克风/);
+  assert.deepEqual(reads, []);
+  const foreignManual = manualRecoveryEntry("S-OTHER");
+  await assertForeignRecordingSnapshot(
+    { entries: [foreignManual], legacyOrphans: [], invalidBlobKeyCount: 0 },
+    SESSION_ID, NEXT_RAW_AUDIO_ID, readBlob);
+  assert.deepEqual(reads, [foreignManual.rawAudioId]);
 });
 
 test("开新麦前：条目占用新命令的 raw id 仍然拒绝，本场次与外场一样", async () => {
@@ -394,7 +412,7 @@ test("开新麦前：条目占用新命令的 raw id 仍然拒绝，本场次与
     await assert.rejects(
       assertForeignRecordingSnapshot(
         { entries: [entry], legacyOrphans: [], invalidBlobKeyCount: 0 },
-        NEXT_RAW_AUDIO_ID, async () => intactBlob()),
+        SESSION_ID, NEXT_RAW_AUDIO_ID, async () => intactBlob()),
       /本机存在待恢复录音，禁止覆盖开新麦克风/,
       entry.sessionId);
   }
@@ -420,7 +438,7 @@ for (const corruption of [
     await assert.rejects(
       assertForeignRecordingSnapshot(
         { entries: [corruption.entry], legacyOrphans: [], invalidBlobKeyCount: 0 },
-        NEXT_RAW_AUDIO_ID, async () => corruption.blob),
+        SESSION_ID, NEXT_RAW_AUDIO_ID, async () => corruption.blob),
       corruption.error);
   });
 }
@@ -449,6 +467,19 @@ test("started 恢复只补传 raw id 与命令一致的那一条，本场次旧�
   assert.equal(harness.sent.length, 1);
   assert.equal(harness.sent[0].facts.raw_audio_id, RAW_AUDIO_ID);
   assert.deepEqual(leftover, before);
+});
+
+test("started 恢复遇到人工平面的本场次条目：照旧拒绝，不读字节、不补传、不造 ACK、条目原样保留", async () => {
+  const entries = [manualRecoveryEntry(), outboxEntry(14.2)];
+  const before = structuredClone(entries);
+  const harness = recoveryHarness(null, { entries });
+  await assert.rejects(
+    settleAutopilotRecordingRecovery(
+      SESSION_ID, startedRecordCommand(), harness.delivery, harness.deps),
+    /本机有本场次人工录音尚未补传/);
+  assert.deepEqual(harness.sent, []);
+  assert.equal(harness.touchedAudio(), false);
+  assert.deepEqual(entries, before);
 });
 
 test("started 命令在本机只有本场次旧命令的残留：返回 none，不补传、不造 ACK", async () => {

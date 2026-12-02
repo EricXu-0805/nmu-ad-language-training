@@ -158,6 +158,9 @@ test("a plain 409 on audioSaved (no 410 contract) keeps the entry", async () => 
 test("an autopilot capture an earlier session kept after its upload failed: receipt or exact 410 removes it, 409 keeps it", async () => {
   // 12-02:本场次上传失败的自动带练录音不再挡新录音,原样留到下一场开麦前,由这条清理链处置。
   // 新场次的凭据登记旧场次 raw id 会被 409 device_session_mismatch 拒,随后只靠 audioSaved 探结果。
+  // 跨场次时新场次凭据的 audioSaved 拿不到收据:能删的只有 410(_superseded_capture_disposition:
+  // 同受试者、旧场次已无有效配对、没有任何字节事实),否则 409。收据那一行钉的是客户端
+  // 通用规则,不证明跨场次清理能拿到收据。
   const leftover = entry({ phase: "captured", autopilotStopReason: "user_done" });
   for (const [saved, outcome, removal] of [
     ["ok", "server-saved", ["completeOutbox"]],

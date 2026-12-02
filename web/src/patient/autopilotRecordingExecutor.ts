@@ -647,10 +647,10 @@ class BrowserAutopilotCapture implements AutopilotRecordingCapture {
     const readBlob = (rawId: string) => this.bootstrap.readBlob(rawId);
     const rawAudioId = this.command.payload.raw_audio_id;
     try {
-      await assertForeignRecordingSnapshot(snapshot, rawAudioId, readBlob);
+      await assertForeignRecordingSnapshot(snapshot, this.sessionId, rawAudioId, readBlob);
     } catch {
       const fresh = await this.bootstrap.recoverySnapshot();
-      await assertForeignRecordingSnapshot(fresh, rawAudioId, readBlob);
+      await assertForeignRecordingSnapshot(fresh, this.sessionId, rawAudioId, readBlob);
     }
   }
 
@@ -744,13 +744,14 @@ class BrowserAutopilotCapture implements AutopilotRecordingCapture {
           () => this.bootstrap.recoverySnapshot(),
           isolateLateSettlement,
         );
-        // Only intact entries under other raw IDs may coexist with a new recording,
-        // including this session's superseded ones. Validate before recovery can
+        // Only intact entries under other raw IDs may coexist with a new recording:
+        // other sessions' entries and this session's superseded autopilot captures,
+        // never this session's manual-plane ones. Validate before recovery can
         // mutate an entry, then validate what remains.
         await this.stage(
           deadline,
           "recording_recovery_validation",
-          () => assertForeignRecordingSnapshot(snapshot,
+          () => assertForeignRecordingSnapshot(snapshot, this.sessionId,
             this.command.payload.raw_audio_id, (rawId) => this.bootstrap.readBlob(rawId)),
           isolateLateSettlement,
         );

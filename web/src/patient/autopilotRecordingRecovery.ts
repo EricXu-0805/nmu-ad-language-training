@@ -79,23 +79,39 @@ export async function assertRecoverableOutboxBlob(
   return blob;
 }
 
+/** 人工平面（useVoxRecorder）的条目不带 autopilotStopReason；自动带练每条录音落盘前都带。 */
+function isSameSessionManualEntry(entry: AudioOutboxEntry, sessionId: string): boolean {
+  return entry.sessionId === sessionId && entry.autopilotStopReason === undefined;
+}
+
 /**
- * Complete evidence under any other raw ID can coexist with a fresh command.
+ * 开新麦前：哪些本机条目可以与这条新录音命令共存。
  *
- * 本场次的条目也算在内：服务器此刻下发的是一条 raw_audio_id 不同的新 pending 录音
- * 命令，它同一时刻只有这一条当前命令，失败或被取代的旧命令不会再被投影成
- * started，恢复链永远不会再要那份旧录音。它与外场条目一样只核对完整、原样保留，
- * 交给转人工或下一场开麦前的外场清理按收据或精确 410 处置。
+ * 拒绝开麦：占用新命令 raw id 的条目；人工平面留下的本场次条目（那段人工回答要在
+ * 本场转人工补传，自动带练不越过它）。其余只核对字节完整、原样保留，不上传、不删除：
+ * 别的场次的条目，和本场次自动带练失败或被取代的旧命令留下的残留。后者能放行，
+ * 证明来自调用点：服务器此刻下发的是一条 raw id 不同的新 pending 录音命令，它只投影
+ * current_command_id，旧命令不会再成为 started，恢复链永远不会再要那份旧录音。
+ *
+ * 本场次残留的去向（服务端 app/main.py）：本场转人工时，人工平面录音器用本场凭据
+ * 补传，有 audioSaved 收据或精确 410 才删。下一场开麦前的外场清理拿的是新场次凭据，
+ * 登记和 audioSaved 都会被 409 device_session_mismatch 拒，拿不到收据；只有
+ * _superseded_capture_disposition 的 410 能删，条件是同一受试者、这台设备在旧场次
+ * 已没有有效配对、服务端对这个槽没有任何字节事实。已上传过字节的、换了受试者的、
+ * 旧场次配对仍有效的会一直留在本机。留着的每一条，之后每条录音开麦前都要重读核对
+ * 一次字节；成了外场条目后，每次页面加载后的第一条录音还要先为它们跑一轮外场清理
+ * （软预算 FOREIGN_DRAIN_SOFT_BUDGET_MS）。
  */
 export async function assertForeignRecordingSnapshot(
   snapshot: AutopilotRecoverySnapshot,
+  sessionId: string,
   newRawAudioId: string,
   readBlob: AutopilotRecoveryDependencies["readBlob"],
 ): Promise<void> {
   assertRecoverySnapshotUnambiguous(snapshot);
   for (const entry of snapshot.entries) {
     parseAudioOutboxEntry(entry);
-    if (entry.rawAudioId === newRawAudioId) {
+    if (entry.rawAudioId === newRawAudioId || isSameSessionManualEntry(entry, sessionId)) {
       throw new Error("本机存在待恢复录音，禁止覆盖开新麦克风");
     }
   }
@@ -166,6 +182,9 @@ async function recoverAutopilotRecording(
   try {
     const snapshot = await deps.recoverySnapshot();
     assertRecoverySnapshotUnambiguous(snapshot);
+    if (snapshot.entries.some((entry) => isSameSessionManualEntry(entry, sessionId))) {
+      throw new Error("本机有本场次人工录音尚未补传");
+    }
     // 只有 id 与这条 started 命令相同的本场次条目可以补传。本场次 id 不同的条目属于
     // 失败或被取代的旧命令，与外场条目一样只核对完整、原样保留。
     const current = snapshot.entries.filter((entry) => entry.sessionId === sessionId
@@ -267,11 +286,6 @@ function pausedWithoutCommand(
     last_ack: null,
     pause_reason: pauseReason,
   };
-}
-
-/** 人工平面（useVoxRecorder）的条目不带 autopilotStopReason；自动带练每条录音落盘前都带。 */
-function isSameSessionManualEntry(entry: AudioOutboxEntry, sessionId: string): boolean {
-  return entry.sessionId === sessionId && entry.autopilotStopReason === undefined;
 }
 
 /**

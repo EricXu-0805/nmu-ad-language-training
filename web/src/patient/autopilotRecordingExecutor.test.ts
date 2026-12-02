@@ -2314,6 +2314,42 @@ test("本场次上一条录音上传失败留下的残留不挡新命令：照�
   await capture.closed;
 });
 
+test("本场次人工平面的未发录音(不带 autopilotStopReason)照旧挡住开麦:不取流、不授权,条目原样保留", async (context) => {
+  // 人工接管后上传失败、研究者切回 AI:这段人工回答要在本场转人工补传,自动带练不越过它。
+  const clock = clockDouble();
+  const devices = installDeviceDoubles(clock);
+  context.after(() => devices.restore());
+  const manual = createAudioOutboxEntry({
+    rawAudioId: "raw-manual-0001", sessionId: SESSION, turnKey: "itm-0001#1",
+    containsDirectIdentifier: false, durationSeconds: 3, blob: recordingBlob(),
+  });
+  const original = structuredClone(manual);
+  const harness = bootstrapHarness(clock, {
+    recoverySnapshot: async () => ({ ...EMPTY_SNAPSHOT, entries: [manual] }),
+    readBlob: async () => recordingBlob(),
+    drainForeignOutbox: async () => {},
+  });
+  const capture = new BrowserAutopilotRecordingExecutor(SESSION, {
+    ownerGeneration: 13, isForeground: () => true, bootstrap: harness.ports,
+  }).start(recordCommand() as never);
+  capture.stopped.catch(() => {});
+  let outcome: unknown = undefined;
+  void capture.started.then(() => { outcome = "started"; }, (reason: unknown) => { outcome = reason; });
+  try {
+    await pumpUntil(() => outcome !== undefined || devices.userMediaCalls > 0);
+    assert.equal(devices.userMediaCalls, 0);
+    assert.ok(outcome instanceof AutopilotMediaError);
+    const error = outcome as AutopilotMediaError;
+    assert.equal(error.errorCode, "recording_start_failed");
+    assert.equal(error.failureStage, "recording_recovery_validation");
+    assert.ok(!harness.calls.includes("authorize:1"));
+    assert.deepEqual(manual, original);
+  } finally {
+    harness.advance(PRE_START_BUDGET_MS);
+    await capture.closed;
+  }
+});
+
 test("生产端口把页面级尝试记忆传给外场清理:同一场试过的旧录音不再每题重传", () => {
   // 2026-11-26 生产:4 段别场录音每题重传、开录 ~1.7 s → ~5 s。记忆只在这一个接线点生效,
   // 删掉这个实参其余测试全绿,所以钉在源码上。
