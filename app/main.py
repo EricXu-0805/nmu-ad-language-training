@@ -5295,7 +5295,8 @@ def _issue_live_session_capability(
         if had_active_capability:
             try:
                 fenced = autopilot_service.fence_autonomous_scope_for_device_rotation(
-                    s, session_id=session_id)
+                    s, session_id=session_id,
+                    revoked_token_hashes=frozenset(row.token_hash for row in active_rows))
                 # Week1 playback and capture generations must also be fenced:
                 # the replacement device cannot complete the old presentation.
                 if fenced or sess.week_no == 1:

@@ -2019,12 +2019,23 @@ def _assert_pair_response_matches_the_new_capability(
     assert old.revoked_at is not None
 
 
-def _assert_one_winner_shape(env: LegacyEnv, *, reason: str, source: str):
-    """Whichever governance action won, the scope must look exactly like this."""
+def _assert_one_winner_shape(env: LegacyEnv, *, reason: str, source: str,
+                             then_rotated: bool = False):
+    """Whichever governance action won, the scope must look exactly like this.
+
+    ``then_rotated``: the re-pair came after the terminal pause and revoked its
+    still-undrained issued capability, so it appends one paused -> paused
+    device-rotation fact behind the winner, on the same command.
+    """
     pauses = _pause_events(env)
-    assert len(pauses) == 1
+    assert len(pauses) == (2 if then_rotated else 1)
     assert pauses[0].reason_code == reason
     assert json.loads(pauses[0].payload_json)["source"] == source
+    if then_rotated:
+        assert (pauses[1].actor_type, pauses[1].reason_code, pauses[1].from_status,
+                pauses[1].to_status, pauses[1].command_id) == (
+            "system", "autopilot_device_rotated", "paused", "paused",
+            pauses[0].command_id)
     state = _state(env)
     assert state.status == "paused"
     assert state.current_command_id is None
@@ -2093,9 +2104,11 @@ def test_terminal_pause_winning_the_lock_race_completes_before_a_re_pair(
         legacy_env, pair_response, device_id)
     _assert_one_winner_shape(
         legacy_env, reason="legacy_repeat_recovery_complete",
-        source="legacy_repeat_recovery")
+        source="legacy_repeat_recovery", then_rotated=True)
     after_state = _state(legacy_env)
-    assert after_state.revision == before_state.revision + 1
+    # +1 终态暂停,+1 配对随后记下的换设备暂停(发行凭据此时才被吊销,收麦再也到不了)。
+    assert after_state.revision == before_state.revision + 2
+    assert after_state.last_error_code == "autopilot_device_rotated"
     with Session(legacy_env.engine) as session:
         after_runtime = session.get(
             SessionRuntimeState, legacy_env.chain.session_id)

@@ -2601,6 +2601,7 @@ def fence_autonomous_scope_for_device_rotation(
     db: Session,
     *,
     session_id: str,
+    revoked_token_hashes: frozenset[str] = frozenset(),
     now: datetime | None = None,
 ) -> bool:
     """Atomically pause a server-hosted P0a scope when its device is rotated.
@@ -2618,9 +2619,24 @@ def fence_autonomous_scope_for_device_rotation(
     staged, must pause SessionRuntimeState in the same transaction when this
     returns ``True``, and must commit the whole thing exactly once: pairing
     and its fencing land in one atomic snapshot, or neither does. Returns
-    ``False`` when there is no autonomous P0a scope to fence (manual mode, or
-    already paused/terminal) — an ordinary re-pair during manual operation
-    must not be disrupted.
+    ``False`` when there is no running autonomous P0a scope to fence (manual
+    mode, or already paused/terminal) — an ordinary re-pair during manual
+    operation must not be disrupted.
+
+    An already-paused scope whose latest fact is a pause still owed an exact
+    drain gets the same rotation fact, paused -> paused, when
+    ``revoked_token_hashes`` (the session capabilities this pairing revoked)
+    include that command's issued capability.  Drain-target/drain-ack accept
+    only the issued, unrevoked capability, so that drain can never arrive
+    (2026-12-02 S2: researcher pause, then the tablet re-attached and the
+    console offered neither resume nor takeover).  The fact lets
+    ``_rotation_proves_media_terminal`` unlock resume/takeover/adjudicate/
+    activate, and its revision bump keeps the console from reading the
+    ``takeover_ready`` flip as a same-revision contradiction.  As for a running
+    scope, any device's re-pair of the session counts: the old device's
+    physical media is not proven stopped, but its revoked bearer can no longer
+    write any fact.  This path still returns ``False``: the runtime keeps
+    whatever state the original pause gave it.
     """
     observed_at = _utc_naive(now) if now is not None else _utc_now_naive()
     state = db.exec(select(SessionAutopilotState).where(
@@ -2630,17 +2646,36 @@ def fence_autonomous_scope_for_device_rotation(
         return False
     if state.scope_key != P0A_SCOPE_KEY:
         _fail("autopilot_state_invalid", "自动驾驶 scope 非法")
-    if state.status in {"paused", "scope_completed", "failed"}:
+    if state.status in {"scope_completed", "failed"}:
         return False
 
     from_status = state.status
     command_id = state.current_command_id
     previous_revision = state.revision
-    # Same fencing as pause_autonomous_scope_for_researcher: a stale in-flight
-    # provider result from the old device generation must never persist ASR/
-    # judgement facts or route a command after this transaction commits.
-    evidence_ledger.invalidate_processing_claims(db, session_id=session_id)
-    evidence_ledger.invalidate_capture_processing_claims(db, session_id=session_id)
+    if from_status == "paused":
+        # Same matchers as drain-target/drain-ack.  A drain, failure or earlier
+        # rotation fact would be the latest event instead, so no takeover proof
+        # can already hold here.
+        latest = _latest_control_event(db, session_id)
+        command = (db.get(RuntimeCommand, latest.command_id)
+                   if latest is not None and latest.command_id is not None
+                   else None)
+        if (command_id is not None
+                or command is None
+                or command.issued_capability_token_hash not in revoked_token_hashes
+                or not _command_matches_control_state(command, state)
+                or not (_researcher_pause_matches(
+                            latest, state=state, command=command)
+                        or _external_stop_pause_matches(
+                            db, latest, state=state, command=command))):
+            return False
+        command_id = command.id
+    else:
+        # Same fencing as pause_autonomous_scope_for_researcher: a stale in-flight
+        # provider result from the old device generation must never persist ASR/
+        # judgement facts or route a command after this transaction commits.
+        evidence_ledger.invalidate_processing_claims(db, session_id=session_id)
+        evidence_ledger.invalidate_capture_processing_claims(db, session_id=session_id)
     state.status = "paused"
     state.current_command_id = None
     state.revision += 1
@@ -2677,7 +2712,7 @@ def fence_autonomous_scope_for_device_rotation(
     ))
     db.flush()
     db.expire(state)
-    return True
+    return from_status != "paused"
 
 
 def fence_autonomous_scope_for_external_stop(
@@ -3601,23 +3636,15 @@ def _external_stop_pause_matches(
     *,
     state: SessionAutopilotState,
     command: RuntimeCommand,
-    require_current_reason: bool = True,
 ) -> bool:
-    """Verify a non-command-ACK stop before accepting the exact device drain.
-
-    ``require_current_reason=False`` is for the revoked-issuer takeover proof
-    only: a paused-state adjudication saved during a provider outage rewrites
-    ``last_error_code`` without a control event, and that must not strand a
-    scope whose drain can no longer arrive.
-    """
+    """Verify a non-command-ACK stop before accepting the exact device drain."""
     if (not _control_event_matches_state(event, state)
             or event.event_type != "pause"
             or event.command_id != command.id
             or event.from_mode != "autonomous"
             or event.to_mode != "autonomous"
             or event.to_status != "paused"
-            or (require_current_reason
-                and event.reason_code != state.last_error_code)
+            or event.reason_code != state.last_error_code
             or event.actor_type not in {"system", "researcher", "device"}):
         return False
     try:
@@ -3867,35 +3894,6 @@ def _rotation_proves_media_terminal(
     return issued is not None and issued.revoked_at is not None
 
 
-def _revoked_issuer_proves_media_terminal(
-    db: Session,
-    *,
-    event: AutopilotControlEvent,
-    command: RuntimeCommand,
-    state: SessionAutopilotState,
-) -> bool:
-    """暂停之后发行凭据被吊销 = 与换设备暂停同一份媒体终止证明。
-
-    2026-12-02 S2:研究者暂停后平板整页刷新,/device/attach 给同一台设备换发新凭据、
-    吊销旧凭据。场次已是 paused,换设备围栏不再记暂停事件,最新事实仍是那次暂停;
-    收麦只认命令的发行凭据,而它已吊销,新页面永远交不出证明,继续、接管、裁定全被拒,
-    只能中止。
-    安全理由同 _rotation_proves_media_terminal。只替代本来就要等发行设备收麦的暂停
-    (研究者暂停、可收麦的外部停止),且只认本代际、本命令;发行凭据仍有效、已过期
-    或仅可恢复都不算,照旧等收麦。
-    """
-    if not (_researcher_pause_matches(event, state=state, command=command)
-            or _external_stop_pause_matches(
-                db, event, state=state, command=command,
-                require_current_reason=False)):
-        return False
-    issued = db.get(PatientDeviceCapability, command.issued_capability_token_hash)
-    return (issued is not None
-            and issued.session_id == command.session_id
-            and issued.device_id_hash == command.issued_device_id_hash
-            and issued.revoked_at is not None)
-
-
 def _concluded_positions(db: Session, session_id: str) -> set[tuple[str, int]]:
     return set(db.exec(
         select(ItemEvent.item_id, TurnEvent.turn_seq)
@@ -4047,8 +4045,6 @@ def _safe_takeover_proof(
                 or _failure_proves_media_terminal(
                     db, event=latest, command=command, state=state)
                 or _rotation_proves_media_terminal(
-                    db, event=latest, command=command, state=state)
-                or _revoked_issuer_proves_media_terminal(
                     db, event=latest, command=command, state=state)):
             return latest, command
         _fail("autopilot_takeover_drain_required", "研究者暂停后必须先由发行设备完成收麦证明")

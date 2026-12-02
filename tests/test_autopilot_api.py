@@ -5415,10 +5415,18 @@ def test_takeover_requires_exact_drain_and_drain_requires_issued_current_device(
 
     with Session(api_clients.engine) as session:
         state = session.get(SessionAutopilotState, SESSION_ID)
-        events = list(session.exec(select(AutopilotControlEvent)))
-        assert state is not None and state.revision == 2
+        events = list(session.exec(select(AutopilotControlEvent).order_by(
+            AutopilotControlEvent.event_seq)))
+        # 换设备配对吊销了暂停命令的发行凭据:同事务记一条 paused→paused 换设备暂停
+        # (revision 2→3)顶替再也到不了的收麦;之后两次 409 收麦不写任何东西。
+        assert state is not None and state.revision == 3
         assert state.mode == "autonomous"
-        assert [event.event_type for event in events] == ["start", "pause"]
+        assert state.last_error_code == "autopilot_device_rotated"
+        assert [event.event_type for event in events] == ["start", "pause", "pause"]
+        assert (events[-1].actor_type, events[-1].reason_code, events[-1].from_status,
+                events[-1].to_status, events[-1].command_id) == (
+            "system", "autopilot_device_rotated", "paused", "paused",
+            events[-2].command_id)
 
 
 def test_device_failure_is_terminal_drain_proof_without_duplicate_event(
