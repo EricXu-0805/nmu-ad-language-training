@@ -136,7 +136,9 @@ def test_researcher_pause_then_reattach_records_rotation_and_unlocks_resume(
     status = _status(api_clients)
     assert (status["mode"], status["status"], status["takeover_ready"]) == (
         "autonomous", "paused", True)
-    assert status["last_error_code"] == "autopilot_device_rotated"
+    # 暂停原因码保留(研究者暂停本来就不写码),换设备只记进控制账本:
+    # 带专门码的暂停在控制台的提示和闸不被冲掉。
+    assert status["last_error_code"] == before["last_error_code"]
     assert status["state_revision"] == before["state_revision"] + 1
     assert _event_types(api_clients) == ["start", "pause", "pause"]
     _assert_rotation_fact(api_clients)
@@ -268,7 +270,7 @@ def test_patient_pause_then_reattach_before_drain_unlocks_resume(
     new_headers = _reattach_same_device(api_clients)
     rotated = _status(api_clients)
     assert (rotated["takeover_ready"], rotated["last_error_code"]) == (
-        True, "autopilot_device_rotated")
+        True, "patient_requested_pause")
     assert rotated["state_revision"] == status["state_revision"] + 1
     _assert_rotation_fact(api_clients)
     resumed = _resume(api_clients, key="resume-patient-pause-reattach-0001",
@@ -404,7 +406,7 @@ def test_pin_pair_of_a_different_device_during_an_undrained_pause_counts_as_rota
     other_headers = _pin_pair(api_clients)
     status = _status(api_clients)
     assert (status["takeover_ready"], status["last_error_code"]) == (
-        True, "autopilot_device_rotated")
+        True, before["last_error_code"])
     assert status["state_revision"] == before["state_revision"] + 1
     _assert_rotation_fact(api_clients)
     for response in (
@@ -507,7 +509,8 @@ def test_every_status_change_in_the_reattach_flow_advances_state_revision(
     _assert_every_change_advances_revision(snapshots)
     assert [(s["status"], s["takeover_ready"]) for s in snapshots[2:4]] == [
         ("paused", False), ("paused", True)]
-    assert snapshots[3]["last_error_code"] == "autopilot_device_rotated"
+    assert snapshots[3]["last_error_code"] == snapshots[2]["last_error_code"] == (
+        None if pause == "researcher" else "patient_requested_pause")
     reissued = api_clients.device.get(
         f"/sessions/{SESSION_ID}/autopilot/next", headers=new_headers)
     assert reissued.status_code == 200, reissued.text

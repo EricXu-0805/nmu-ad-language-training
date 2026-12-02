@@ -2682,7 +2682,12 @@ def fence_autonomous_scope_for_device_rotation(
     state.lease_owner = None
     state.lease_acquired_at = None
     state.lease_expires_at = None
-    state.last_error_code = "autopilot_device_rotated"
+    if from_status != "paused":
+        # A paused scope keeps the code its own pause gave it: the console keys
+        # hints and gates on it (content gap, repeat limit, consent revoked,
+        # patient pause tone), and the rotation fact lives in the ledger, which
+        # is all _rotation_proves_media_terminal reads.
+        state.last_error_code = "autopilot_device_rotated"
     state.updated_at = observed_at
     db.add(state)
     db.add(AutopilotControlEvent(

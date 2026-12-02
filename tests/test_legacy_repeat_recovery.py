@@ -2108,7 +2108,8 @@ def test_terminal_pause_winning_the_lock_race_completes_before_a_re_pair(
     after_state = _state(legacy_env)
     # +1 终态暂停,+1 配对随后记下的换设备暂停(发行凭据此时才被吊销,收麦再也到不了)。
     assert after_state.revision == before_state.revision + 2
-    assert after_state.last_error_code == "autopilot_device_rotated"
+    # 暂停中的换设备只进控制账本,补判终态暂停的原因码照旧(控制台按它给提示和闸)。
+    assert after_state.last_error_code == "legacy_repeat_recovery_complete"
     with Session(legacy_env.engine) as session:
         after_runtime = session.get(
             SessionRuntimeState, legacy_env.chain.session_id)

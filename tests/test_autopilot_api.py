@@ -5421,7 +5421,8 @@ def test_takeover_requires_exact_drain_and_drain_requires_issued_current_device(
         # (revision 2→3)顶替再也到不了的收麦;之后两次 409 收麦不写任何东西。
         assert state is not None and state.revision == 3
         assert state.mode == "autonomous"
-        assert state.last_error_code == "autopilot_device_rotated"
+        # 暂停中的换设备只进控制账本,不改研究者暂停留下的原因码(研究者暂停不写码)。
+        assert state.last_error_code is None
         assert [event.event_type for event in events] == ["start", "pause", "pause"]
         assert (events[-1].actor_type, events[-1].reason_code, events[-1].from_status,
                 events[-1].to_status, events[-1].command_id) == (
