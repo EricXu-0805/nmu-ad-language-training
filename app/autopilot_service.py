@@ -3601,15 +3601,23 @@ def _external_stop_pause_matches(
     *,
     state: SessionAutopilotState,
     command: RuntimeCommand,
+    require_current_reason: bool = True,
 ) -> bool:
-    """Verify a non-command-ACK stop before accepting the exact device drain."""
+    """Verify a non-command-ACK stop before accepting the exact device drain.
+
+    ``require_current_reason=False`` is for the revoked-issuer takeover proof
+    only: a paused-state adjudication saved during a provider outage rewrites
+    ``last_error_code`` without a control event, and that must not strand a
+    scope whose drain can no longer arrive.
+    """
     if (not _control_event_matches_state(event, state)
             or event.event_type != "pause"
             or event.command_id != command.id
             or event.from_mode != "autonomous"
             or event.to_mode != "autonomous"
             or event.to_status != "paused"
-            or event.reason_code != state.last_error_code
+            or (require_current_reason
+                and event.reason_code != state.last_error_code)
             or event.actor_type not in {"system", "researcher", "device"}):
         return False
     try:
@@ -3859,6 +3867,35 @@ def _rotation_proves_media_terminal(
     return issued is not None and issued.revoked_at is not None
 
 
+def _revoked_issuer_proves_media_terminal(
+    db: Session,
+    *,
+    event: AutopilotControlEvent,
+    command: RuntimeCommand,
+    state: SessionAutopilotState,
+) -> bool:
+    """暂停之后发行凭据被吊销 = 与换设备暂停同一份媒体终止证明。
+
+    2026-12-02 S2:研究者暂停后平板整页刷新,/device/attach 给同一台设备换发新凭据、
+    吊销旧凭据。场次已是 paused,换设备围栏不再记暂停事件,最新事实仍是那次暂停;
+    收麦只认命令的发行凭据,而它已吊销,新页面永远交不出证明,继续、接管、裁定全被拒,
+    只能中止。
+    安全理由同 _rotation_proves_media_terminal。只替代本来就要等发行设备收麦的暂停
+    (研究者暂停、可收麦的外部停止),且只认本代际、本命令;发行凭据仍有效、已过期
+    或仅可恢复都不算,照旧等收麦。
+    """
+    if not (_researcher_pause_matches(event, state=state, command=command)
+            or _external_stop_pause_matches(
+                db, event, state=state, command=command,
+                require_current_reason=False)):
+        return False
+    issued = db.get(PatientDeviceCapability, command.issued_capability_token_hash)
+    return (issued is not None
+            and issued.session_id == command.session_id
+            and issued.device_id_hash == command.issued_device_id_hash
+            and issued.revoked_at is not None)
+
+
 def _concluded_positions(db: Session, session_id: str) -> set[tuple[str, int]]:
     return set(db.exec(
         select(ItemEvent.item_id, TurnEvent.turn_seq)
@@ -4010,6 +4047,8 @@ def _safe_takeover_proof(
                 or _failure_proves_media_terminal(
                     db, event=latest, command=command, state=state)
                 or _rotation_proves_media_terminal(
+                    db, event=latest, command=command, state=state)
+                or _revoked_issuer_proves_media_terminal(
                     db, event=latest, command=command, state=state)):
             return latest, command
         _fail("autopilot_takeover_drain_required", "研究者暂停后必须先由发行设备完成收麦证明")
