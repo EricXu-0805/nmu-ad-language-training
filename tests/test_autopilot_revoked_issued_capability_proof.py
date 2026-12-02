@@ -631,6 +631,101 @@ def test_new_capability_drain_endpoints_after_reattach_keep_the_device_mismatch_
     assert _event_types(api_clients) == events == ["start", "pause", "pause"]
 
 
+def _ack_path(command: dict) -> str:
+    return f"/sessions/{SESSION_ID}/autopilot/commands/{command['command_key']}/acks"
+
+
+def _ack_ledger(clients, capability_token_hash: str) -> tuple:
+    with Session(clients.engine) as session:
+        state = session.get(SessionAutopilotState, SESSION_ID)
+        return (
+            (state.revision, state.status, state.current_command_id),
+            [(row.id, row.state, row.revision) for row in session.exec(
+                select(RuntimeCommand).order_by(RuntimeCommand.command_seq))],
+            session.get(PatientDeviceCapability,
+                        capability_token_hash).last_autopilot_event_seq,
+            [(row.device_id_hash, row.device_event_seq, row.ack_type)
+             for row in session.exec(
+                 select(RuntimeCommandAck).order_by(RuntimeCommandAck.id))],
+        )
+
+
+@pytest.mark.parametrize("rotation", ["same_device_attach", "other_device_pin_pair"])
+@pytest.mark.parametrize("pause", ["researcher", "patient"])
+def test_first_ack_after_reattach_and_resume_must_continue_the_device_sequence(
+        api_clients, monkeypatch, pause, rotation):
+    """重连后「继续」,服务器这边能一路走到录音命令,前提是新页面的事件序号接着这台设备数。
+
+    device_event_seq 按 (session_id, device_id_hash) 唯一(autopilot_contract.py 的契约、
+    约束 uq_runtime_command_ack_device_seq),重放判定在一切代际检查之前;新凭据的高水位
+    却从 0 起。同一台平板重连 device_id_hash 不变,新页面若从 1 重数(77b51f2 的老人端
+    按凭据存 checkpoint),第一条回执就撞上旧页面用过的号:409 autopilot_ack_conflict,
+    什么都不写,原样重放永远 409。另一台设备 PIN 配对,序号从 1 起。
+
+    服务端只负责放行。重连后「继续」要走通,老人端还得做到两件事:换凭据后序号接着本场
+    本机的最大号往后数(web/src/patient/autopilotAckDelivery.ts);新页面问收麦得 409
+    autopilot_drain_device_mismatch(上一条测试)之后,研究者「继续」时仍要重探 /next
+    (web/src/patient/autopilotHookRuntimeGate.ts;77b51f2 把这个 409 落成告警档,告警档
+    不重探)。缺了这两处,重连后只有「转为人工操作」走得通。
+    """
+    _enable_p0a(monkeypatch)
+    assert _start(api_clients).status_code == 200
+    question = _device_next(api_clients)
+    assert question is not None and question["kind"] == "tts"
+    old_started = api_clients.device.post(
+        _ack_path(question), headers=api_clients.device_headers,
+        json=_ack_body(question, ack_type="tts_started",
+                       ack_key="old-page-tts-started-0001", device_event_seq=1))
+    assert old_started.status_code == 200, old_started.text
+    paused = (api_clients.account.post(f"/sessions/{SESSION_ID}/pause")
+              if pause == "researcher" else _patient_pause(api_clients))
+    assert paused.status_code == 200, paused.text
+    new_headers = (_reattach_same_device(api_clients) if rotation == "same_device_attach"
+                   else _pin_pair(api_clients))
+    new_hash = device_capability.token_hash(new_headers["X-Device-Capability"])
+    resumed = _resume(api_clients, key=f"resume-first-ack-{pause}-0001",
+                      expected_revision=_status(api_clients)["state_revision"])
+    assert resumed.status_code == 200, resumed.text
+    reissued = api_clients.device.get(
+        f"/sessions/{SESSION_ID}/autopilot/next", headers=new_headers)
+    assert reissued.status_code == 200, reissued.text
+    command = reissued.json()
+    assert command["kind"] == "tts" and command["command_key"] != question["command_key"]
+
+    restarted = _ack_body(command, ack_type="tts_started",
+                          ack_key="new-page-tts-started-0001", device_event_seq=1)
+    before = _ack_ledger(api_clients, new_hash)
+    first = api_clients.device.post(_ack_path(command), headers=new_headers, json=restarted)
+    next_seq = 2
+    if rotation == "same_device_attach":
+        replayed = api_clients.device.post(
+            _ack_path(command), headers=new_headers, json=restarted)
+        for response in (first, replayed):
+            assert response.status_code == 409, response.text
+            assert _code(response) == "autopilot_ack_conflict"
+        assert _ack_ledger(api_clients, new_hash) == before
+        first = api_clients.device.post(
+            _ack_path(command), headers=new_headers, json={**restarted, "device_event_seq": 2})
+        next_seq = 3
+    assert first.status_code == 200, first.text
+    started = first.json()
+    assert (started["replayed"], started["command_state"]) == (False, "started")
+
+    ended = api_clients.device.post(
+        _ack_path(command), headers=new_headers,
+        json=_ack_body(started["command"], ack_type="tts_ended",
+                       ack_key="new-page-tts-ended-0001", device_event_seq=next_seq,
+                       media_ended=True, media_duration_ms=900))
+    assert ended.status_code == 200, ended.text
+    record = ended.json()["command"]
+    assert (ended.json()["status"], record["kind"]) == ("waiting_recording", "record")
+    with Session(api_clients.engine) as session:
+        issued = session.exec(select(RuntimeCommand).where(
+            RuntimeCommand.idempotency_key == record["command_key"])).one()
+        assert issued.issued_capability_token_hash == new_hash
+        assert session.get(PatientDeviceCapability, new_hash).last_autopilot_event_seq == next_seq
+
+
 def _to_hot_mic_record(clients) -> dict:
     tts = _device_next(clients)
     assert tts is not None and tts["kind"] == "tts"
