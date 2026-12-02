@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:8849cc3d-3293-ecc2-87a2-5a5ecb180f62",
+  "serialNumber": "urn:uuid:e345b8aa-10a4-83c9-82f1-178831e6df3a",
   "version": 1,
   "metadata": {
     "component": {
@@ -9650,6 +9650,32 @@
     },
     {
       "type": "operating-system",
+      "name": "busybox-binsh",
+      "version": "1.37.0-r32",
+      "purl": "pkg:apk/alpine/busybox-binsh@1.37.0-r32",
+      "bom-ref": "pkg:apk/alpine/busybox-binsh@1.37.0-r32",
+      "properties": [
+        {
+          "name": "nmu:apk:constraint",
+          "value": ">=1.37.0-r32"
+        }
+      ]
+    },
+    {
+      "type": "operating-system",
+      "name": "busybox",
+      "version": "1.37.0-r32",
+      "purl": "pkg:apk/alpine/busybox@1.37.0-r32",
+      "bom-ref": "pkg:apk/alpine/busybox@1.37.0-r32",
+      "properties": [
+        {
+          "name": "nmu:apk:constraint",
+          "value": ">=1.37.0-r32"
+        }
+      ]
+    },
+    {
+      "type": "operating-system",
       "name": "krb5-libs",
       "version": "1.22.3-r0",
       "purl": "pkg:apk/alpine/krb5-libs@1.22.3-r0",
@@ -9723,6 +9749,19 @@
         {
           "name": "nmu:apk:constraint",
           "value": ">=1.2.6-r3"
+        }
+      ]
+    },
+    {
+      "type": "operating-system",
+      "name": "ssl_client",
+      "version": "1.37.0-r32",
+      "purl": "pkg:apk/alpine/ssl_client@1.37.0-r32",
+      "bom-ref": "pkg:apk/alpine/ssl_client@1.37.0-r32",
+      "properties": [
+        {
+          "name": "nmu:apk:constraint",
+          "value": ">=1.37.0-r32"
         }
       ]
     },

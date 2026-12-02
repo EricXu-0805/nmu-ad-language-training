@@ -33,8 +33,9 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 #   musl/musl-utils 1.2.6-r3：CVE-2026-107891。
 #   krb5-libs 1.22.3-r0：11-12 镜像扫描在底座 1.22.2-r1 上命中的 Kerberos HIGH。
 #   bash 5.3.9-r1：SEC-30 复扫通过时的版本。
+#   busybox/busybox-binsh/ssl_client 1.37.0-r32：CVE-2026-140044（12-03 CI 镜像扫描在底座 1.37.0-r31 上命中，HIGH）。
 # 抬下限时同步改 tests/test_docker_runtime_permissions.py 的下限表、DEPLOY.md 12.1 与 sbom.cdx.json。
-RUN apk add --no-cache 'bash>=5.3.9-r1' 'libcrypto3>=3.5.9-r1' 'libssl3>=3.5.9-r1' 'libuuid>=2.42.3-r1' 'zlib>=1.4-r0' 'musl>=1.2.6-r3' 'musl-utils>=1.2.6-r3' 'krb5-libs>=1.22.3-r0'
+RUN apk add --no-cache 'bash>=5.3.9-r1' 'libcrypto3>=3.5.9-r1' 'libssl3>=3.5.9-r1' 'libuuid>=2.42.3-r1' 'zlib>=1.4-r0' 'musl>=1.2.6-r3' 'musl-utils>=1.2.6-r3' 'krb5-libs>=1.22.3-r0' 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32'
 
 # 云端为主：默认只装核心运行依赖(不含 pytest/piper)。要本地神经兜底音色可另装 piper。
 COPY requirements-deploy.txt requirements-deploy.lock.txt ./
