@@ -9,7 +9,10 @@ import {
   resolvePatientAutopilotVisibleMode,
   type PatientAutopilotMode,
 } from "./autopilotAdmission.ts";
-import { classifyAutopilotDrainFailure } from "./autopilotDrainRetryPolicy.ts";
+import {
+  classifyAutopilotDrainFailure,
+  pendingAckPermanentlyFenced,
+} from "./autopilotDrainRetryPolicy.ts";
 import {
   canStartAutopilotRunner,
   isAutopilotRuntimeTerminal,
@@ -17,7 +20,10 @@ import {
   shouldReprobeAfterServerResume,
   shouldSchedulePassiveAutopilotPoll,
 } from "./autopilotHookRuntimeGate.ts";
-import { planAutopilotProbeFailure } from "./autopilotProbePolicy.ts";
+import {
+  drainPendingUnlessReleased,
+  planAutopilotProbeFailure,
+} from "./autopilotProbePolicy.ts";
 import {
   restoreAutopilotRuntimeAfterRefresh,
   type AutopilotRecoveryDependencies,
@@ -344,4 +350,47 @@ test("D5⑤ 源码锚:探测 catch 的 stop-legacy 收口写 legacy、清原因�
     join(dirname(fileURLToPath(import.meta.url)), "usePatientAutopilot.ts"), "utf8");
   assert.match(source,
     /if \(failurePlan\.action === "stop-legacy"\) \{\s*probeRetryAttempt\.current = 0;\s*setMode\("legacy"\);\s*setReason\(null\);\s*setResolvedProbeKey\(probeKey\);/);
+});
+
+test("D5⑤ 撞号滞留回执:转人工后重探先撞 409 ack_conflict,/next 的 not_active 照样把老人端送回人工平面", async () => {
+  // 12-02 C 路:换凭据后第一条 ACK 撞上旧凭据用过的序号,envelope 留在 outbox。
+  // apply_device_ack 先判重放、后看模式,转人工之后它仍是 409 autopilot_ack_conflict,
+  // 不是能丢的 command_not_current;探测先重放它,原来每次都在这里落回告警档。
+  const conflict = new ApiError(409, "设备回执幂等事实或事件序号冲突", {
+    code: "autopilot_ack_conflict", message: "设备回执幂等事实或事件序号冲突",
+  }, "nested-detail");
+  const notActive = new ApiError(409, "当前场次没有运行中的 P0a", {
+    code: "autopilot_not_active", message: "当前场次没有运行中的 P0a",
+  }, "nested-detail");
+  assert.equal(pendingAckPermanentlyFenced(conflict), false);
+  const probeKey = "S-STUCK-ACK\u0000capability-epoch";
+  const tablet = resumeEdgeEffect(true);
+  assert.equal(tablet(frame(true, "blocked")), false);
+  // 转人工之后研究者点继续:下降沿重探一次。
+  assert.equal(tablet(frame(false, "blocked")), true);
+  assert.equal(tablet(frame(false, "probing")), false);
+  const probeError = await drainPendingUnlessReleased(
+    async () => { throw conflict; },
+    async () => { throw notActive; },
+  ).then(() => assert.fail("探测不应成功"), (error: unknown) => error);
+  assert.deepEqual(planAutopilotProbeFailure(probeError, 0),
+    { action: "stop-legacy", disposition: "legacy-inactive" });
+  const visible = resolvePatientAutopilotVisibleMode({
+    hasSession: true, hasExactCapability: true,
+    probeKey, resolvedProbeKey: probeKey, resolvedMode: "legacy",
+  });
+  assert.equal(visible, "legacy");
+  assert.deepEqual(firedAt([
+    frame(false, visible), frame(true, visible), frame(false, visible),
+  ], tablet), []);
+
+  // 点的是「继续」而不是转人工:服务器仍在自动带练(/next 200),回执的拒绝原样
+  // 落告警档。接着自动带练要靠 ACK 序号接续让新凭据不再撞号;已卡住的凭据要重新配对。
+  const stillOwned = await drainPendingUnlessReleased(
+    async () => { throw conflict; },
+    async () => null,
+  ).then(() => assert.fail("探测不应成功"), (error: unknown) => error);
+  assert.equal(stillOwned, conflict);
+  assert.deepEqual(planAutopilotProbeFailure(stillOwned, 0),
+    { action: "stop-blocked", retryExhausted: false });
 });

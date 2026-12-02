@@ -72,6 +72,7 @@ import {
 } from "./autopilotDrainRetryPolicy.ts";
 import { settleAutopilotServerExit } from "./autopilotServerExitCoordinator.ts";
 import {
+  drainPendingUnlessReleased,
   exactAutopilotApiCode,
   planAutopilotProbeFailure,
 } from "./autopilotProbePolicy.ts";
@@ -377,7 +378,9 @@ export function usePatientAutopilot(input: {
           capability: activeCapability,
           transport: autopilotHttpTransport,
         });
-        const drained = await delivery.drainPending();
+        const drained = await drainPendingUnlessReleased(
+          () => delivery.drainPending(),
+          () => autopilotHttpTransport.next(sessionId));
         const restored = await loadServerRuntime(sessionId, delivery, drained);
         if (cancelled) return;
         stopSpeaking();
