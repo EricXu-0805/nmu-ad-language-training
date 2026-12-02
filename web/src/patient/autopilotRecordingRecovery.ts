@@ -79,17 +79,23 @@ export async function assertRecoverableOutboxBlob(
   return blob;
 }
 
-/** Complete foreign evidence can coexist with a fresh command using a different ID. */
+/**
+ * Complete evidence under any other raw ID can coexist with a fresh command.
+ *
+ * 本场次的条目也算在内：服务器此刻下发的是一条 raw_audio_id 不同的新 pending 录音
+ * 命令，它同一时刻只有这一条当前命令，失败或被取代的旧命令不会再被投影成
+ * started，恢复链永远不会再要那份旧录音。它与外场条目一样只核对完整、原样保留，
+ * 交给转人工或下一场开麦前的外场清理按收据或精确 410 处置。
+ */
 export async function assertForeignRecordingSnapshot(
   snapshot: AutopilotRecoverySnapshot,
-  sessionId: string,
   newRawAudioId: string,
   readBlob: AutopilotRecoveryDependencies["readBlob"],
 ): Promise<void> {
   assertRecoverySnapshotUnambiguous(snapshot);
   for (const entry of snapshot.entries) {
     parseAudioOutboxEntry(entry);
-    if (entry.sessionId === sessionId || entry.rawAudioId === newRawAudioId) {
+    if (entry.rawAudioId === newRawAudioId) {
       throw new Error("本机存在待恢复录音，禁止覆盖开新麦克风");
     }
   }
@@ -160,13 +166,13 @@ async function recoverAutopilotRecording(
   try {
     const snapshot = await deps.recoverySnapshot();
     assertRecoverySnapshotUnambiguous(snapshot);
-    const current = snapshot.entries.filter((entry) => entry.sessionId === sessionId);
-    const foreign = snapshot.entries.filter((entry) => entry.sessionId !== sessionId);
-    if (current.length > 1) {
-      throw new Error("自动驾驶恢复期存在多份待处置录音");
-    }
+    // 只有 id 与这条 started 命令相同的本场次条目可以补传。本场次 id 不同的条目属于
+    // 失败或被取代的旧命令，与外场条目一样只核对完整、原样保留。
+    const current = snapshot.entries.filter((entry) => entry.sessionId === sessionId
+      && entry.rawAudioId === command.payload.raw_audio_id);
+    const retained = snapshot.entries.filter((entry) => !current.includes(entry));
     // A foreign entry with this command's ID is a collision, even without a current entry.
-    for (const entry of foreign) {
+    for (const entry of retained) {
       parseAudioOutboxEntry(entry);
       if (entry.rawAudioId === command.payload.raw_audio_id) {
         throw new Error("本机录音 outbox 标识冲突");
@@ -180,7 +186,7 @@ async function recoverAutopilotRecording(
         entry.durationSeconds, command.payload.max_duration_seconds);
       parseAudioOutboxEntry(entry);
     }
-    for (const other of foreign) await assertRecoverableOutboxBlob(other, deps.readBlob);
+    for (const other of retained) await assertRecoverableOutboxBlob(other, deps.readBlob);
     if (!entry) return null;
     const blob = await assertRecoverableOutboxBlob(entry, deps.readBlob);
     return await deps.finish(command, entry, blob);

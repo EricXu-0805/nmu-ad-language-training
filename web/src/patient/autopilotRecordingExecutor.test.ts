@@ -2236,15 +2236,19 @@ for (const drain of ["rejects", "keeps", "unavailable"] as const) {
 }
 
 for (const boundary of [
-  "current", "invalid-metadata", "legacy", "invalid-key", "missing-blob",
-  "wrong-size", "wrong-type", "wrong-checksum", "raw-collision", "duplicate-id", "corrupt-after-drain",
+  "current-raw-collision", "current-missing-blob", "invalid-metadata", "legacy", "invalid-key",
+  "missing-blob", "wrong-size", "wrong-type", "wrong-checksum", "raw-collision", "duplicate-id",
+  "corrupt-after-drain",
 ] as const) {
   test(`开麦保留旧证据的边界 ${boundary} 仍禁止开麦及覆盖`, async (context) => {
     const clock = clockDouble();
     const devices = installDeviceDoubles(clock);
     context.after(() => devices.restore());
     let entry = foreignOutboxEntry();
-    if (boundary === "current") entry = { ...entry, sessionId: SESSION };
+    if (boundary === "current-raw-collision") {
+      entry = { ...entry, sessionId: SESSION, rawAudioId: recordCommand().payload.raw_audio_id };
+    }
+    if (boundary === "current-missing-blob") entry = { ...entry, sessionId: SESSION };
     if (boundary === "invalid-metadata") entry = { ...entry, sessionId: "" };
     if (boundary === "raw-collision") entry = { ...entry, rawAudioId: recordCommand().payload.raw_audio_id };
     if (boundary === "wrong-checksum") entry = { ...entry, phase: "uploaded", checksum: "0".repeat(64) };
@@ -2256,7 +2260,8 @@ for (const boundary of [
         invalidBlobKeyCount: boundary === "invalid-key" ? 1 : 0,
       }),
       readBlob: async () => {
-        if (boundary === "missing-blob" || (boundary === "corrupt-after-drain" && drained)) return null;
+        if (boundary === "missing-blob" || boundary === "current-missing-blob"
+            || (boundary === "corrupt-after-drain" && drained)) return null;
         if (boundary === "wrong-size") return new Blob(["short"], { type: entry.mimeType });
         if (boundary === "wrong-type") return new Blob([recordingBlob()], { type: "audio/ogg" });
         return recordingBlob();
@@ -2276,6 +2281,38 @@ for (const boundary of [
     await capture.closed;
   });
 }
+
+test("本场次上一条录音上传失败留下的残留不挡新命令：照样取流、授权、开录，残留原样保留、不交外场清理", async (context) => {
+  // 12-02 S2 #16、#18：这条残留让后面每条录音都在开麦前判 recording_recovery_validation，
+  // 麦克风一次没开。新命令的 raw id 不同，旧命令不会再被投影成 started。
+  const clock = clockDouble();
+  const devices = installDeviceDoubles(clock);
+  context.after(() => devices.restore());
+  const leftover = { ...foreignOutboxEntry(), sessionId: SESSION };
+  const original = structuredClone(leftover);
+  const reads: string[] = [];
+  const harness = bootstrapHarness(clock, {
+    recoverySnapshot: async () => ({ ...EMPTY_SNAPSHOT, entries: [leftover] }),
+    readBlob: async (rawId) => {
+      reads.push(rawId);
+      return recordingBlob();
+    },
+    drainForeignOutbox: async () => {},
+  });
+  const capture = new BrowserAutopilotRecordingExecutor(SESSION, {
+    ownerGeneration: 12, isForeground: () => true, bootstrap: harness.ports,
+  }).start(recordCommand() as never);
+  capture.started.catch(() => {});
+  capture.stopped.catch(() => {});
+  await pumpUntil(() => (devices.devices[0]?.starts ?? 0) > 0);
+  assert.equal(devices.userMediaCalls, 1);
+  assert.equal(devices.devices[0]?.starts, 1);
+  assert.deepEqual(harness.calls, ["acquireLease", "recoverySnapshot", "authorize:1"]);
+  assert.deepEqual(reads, [leftover.rawAudioId]);
+  assert.deepEqual(leftover, original);
+  harness.advance(PRE_START_BUDGET_MS);
+  await capture.closed;
+});
 
 test("生产端口把页面级尝试记忆传给外场清理:同一场试过的旧录音不再每题重传", () => {
   // 2026-11-26 生产:4 段别场录音每题重传、开录 ~1.7 s → ~5 s。记忆只在这一个接线点生效,

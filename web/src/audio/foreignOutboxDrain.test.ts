@@ -155,6 +155,24 @@ test("a plain 409 on audioSaved (no 410 contract) keeps the entry", async () => 
   assert.ok(!log.includes("discard"));
 });
 
+test("an autopilot capture an earlier session kept after its upload failed: receipt or exact 410 removes it, 409 keeps it", async () => {
+  // 12-02:本场次上传失败的自动带练录音不再挡新录音,原样留到下一场开麦前,由这条清理链处置。
+  // 新场次的凭据登记旧场次 raw id 会被 409 device_session_mismatch 拒,随后只靠 audioSaved 探结果。
+  const leftover = entry({ phase: "captured", autopilotStopReason: "user_done" });
+  for (const [saved, outcome, removal] of [
+    ["ok", "server-saved", ["completeOutbox"]],
+    ["410", "terminal-discarded", ["discard", "reportDisposal"]],
+    ["409", "kept", []],
+  ] as const) {
+    const log: string[] = [];
+    const d = deps(log, { saved });
+    d.createAudio = async () => { log.push("createAudio"); throw conflict(); };
+    const results = await drainForeignOutboxEntries([leftover], "S-NEW", d);
+    assert.equal(results[0].outcome, outcome, saved);
+    assert.deepEqual(log, ["createAudio", "audioSaved", ...removal], saved);
+  }
+});
+
 test("a registered entry the server still accepts is uploaded, receipted and completed locally", async () => {
   const log: string[] = [];
   const results = await drainForeignOutboxEntries([entry()], "S-NEW", deps(log, {}));
