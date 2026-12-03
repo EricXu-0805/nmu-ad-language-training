@@ -10,6 +10,30 @@
 > `docs/handover/七道门现状表.md`。
 
 
+## 2026-12-03 00:30 UTC 上线 `008ff8b`（「继续」后老人端不跟、暂停后重连卡死、重连回执撞号、上传失败后录音全挡）
+
+- 起因：12-02 北京 15:20 起第二位老人那一场（第 2 周正式训练）。研究者点了 12 次「继续」，其中 8 次老人端根本没去取下一题，屏幕停在「我们先等一下 / 请找工作人员」；现场为此按了 9 次「暂停练习」。15:45:05 研究者暂停，15:45:52 老人端刷新，之后控制台不再给「继续」和「转为人工操作」，15:54 中止（technical_failure）。前 21 题有记录，停在第 22 题。第一位老人那一场 15:13 正常做完。
+- 根因（诊断工作流 `wf_3c72a544-cf4`；本机真 Chrome 在 `77b51f2` 上确定性复现了 6 个场景）：
+  - 告警档不醒：`shouldReprobeAfterServerResume` 只放行 server 终态和 blocked 的平静档、耗尽档。老人端进告警档有两条路。一是上传时 `/live/state` 卡了 14 s（07:39:00→07:39:14 UTC，心跳照常），runner 被拆，排队的被动 `GET /next` 409 经 `AutopilotExecutionFence.runPassive` 漏进收麦，被判成告警。二是新页签 attach 换了凭据，drain-target 回 409 `autopilot_drain_device_mismatch`。
+  - 暂停后重连死局：`/device/attach` 吊销了暂停那条命令的发行凭据，收麦永远到不了，`_safe_takeover_proof` 不成立。
+  - 重连回执撞号：checkpoint 按 (session, capability) 存，新凭据的序号从 1 开始；服务器按 (session, device_id_hash, seq) 判重放，返回 409 `autopilot_ack_conflict`（07:44:21 那条）。
+  - 本场次录音残留：上传失败留在 IndexedDB 里的同场次条目，让之后每条自动录音在开麦前就失败，报 `recording_start_failed / recording_recovery_validation`。
+- 实际发布 `008ff8b4e501414f2b4a789c6cabf3ce9a375498`（[PR #69](https://github.com/EricXu-0805/nmu-ad-language-training/pull/69)，同 SHA 快进 main），前版 `77b51f2`。PR CI 五项全过；网页与产物来自 main/push CI `47002970367`（image、supply-chain 成功）。这次换网页目录和 `app/ai_quality_service.py`、`app/autopilot_service.py`、`app/main.py`、`Dockerfile`，维护期里重启 nmu 一次（MainPID 142074 → 171201，`NRestarts=0`）。不迁移，库头仍 `a7c3e9d2b641`；`.env` 不动，两床开关仍开。
+- 发布工具：PM 目录 307，即 299 那套（带重启），基线换成 303 的：`77b51f2`；受管的非网页文件是上面四个；未收尾检查看 299/303/307；夹具换成 12-02 从生产只读拷下的部署记录。两路各核 32 项。部署树 891 个源码文件、25 个网页文件；快照 `20261203-002936`；回执 `/opt/nmu/release-307-20261203-002840/final-release.json`；部署索引 SHA `b83b628df459f09d72eb39b61013117da60933cbf3560f70e0b251babf14af56`；网页清单 `3f1e3ffcb5fcc741f84f77269ef6b4f293e30c032e9506750adb722b9311955f`。上线时近 10 分钟真实使用 0 次，进行中场次 0 个。
+- 内容：
+  - 服务器：暂停中重新配对、并且吊销了暂停那条命令的发行凭据时，同一事务里记一条 system 换设备暂停（paused→paused），推进 revision，复用 9-17 的 `_rotation_proves_media_terminal`。暂停原因码保留原值。范围是本场任何设备的重新配对，与 9-17 一致。AI 质量统计的接管前驱认换设备暂停，含运行中、暂停中两种形状，顺带补上 9-17 的缺口。
+  - 老人端：`runPassive` 的落地标记不再带出被动操作的拒绝；研究者授权的 session.paused 真→假下降沿到来时，任一 blocked 档都重探一次（probing 不放行）；新凭据收麦拿到 device mismatch 时走平静档；撞号滞留的回执不再挡住转人工。
+  - 回执序号：新 owner 在一个 readwrite 事务里接上本场所有 checkpoint 和 pending 中的最大序号。
+  - 本场次残留：只拒同一 raw id。同场次、raw id 不同、属于自动平面的残留，做完整性检查后留在本机，不删不传，下一场按收据或 410 处置。它们不再挡录音，也不再让 `/next=null` 的空档把页面锁成 paused。人工平面没发出的录音照旧挡住。
+  - CI 镜像：busybox、busybox-binsh、ssl_client 下限抬到 1.37.0-r32（CVE-2026-140044，当天入库）。
+- 测试：后端全量 5323 passed / 21 skipped；前端 83 + 1957 过。本机真 Chrome（PM 306 驱动）跑了 7 个场景：修复版全过；`77b51f2` 上 6 个 FAIL，回归基线通过。对抗复核三轮：第一轮抓到 `48dae12` 只翻 `takeover_ready`、不推进 revision，控制台会锁成「服务器状态待核实」，已改为记事件；发布前的整体复核没有 blocker。
+- 没做的（复核里的 important，已接受）：
+  - 老人端重探仍要先采样到 session.paused 真→假。如果研究者在老人端还没看到暂停时就点了「继续」（网络正卡的时候），或者下降沿正落在探测途中，老人端仍可能不跟。现场口径：再点一次「暂停」，等老人端显示已暂停，再点「继续」。修复前就有这个问题。
+  - 本场次自动录音残留会留在床旁电脑上，没有时限，界面上也看不到，要到下一场才按收据或 410 处置，部分情形会长期留存。
+  - 生产上已经撞号卡住的 owner 要再换一次凭据；本机 IndexedDB 被清过时仍会撞号，彻底解决要迁移唯一约束。
+  - 断网时没送出的失败回执：服务器停在 waiting_recording，要研究者先暂停再继续。
+  - 旧录音命令预分配的音频槽，仍接受本场任何有效凭据写入的字节（已有问题）。
+
 ## 2026-12-01 09:02 UTC 上线 `77b51f2`（老人端重连后录音时不显示「正在听您说」；react-router 7.18.5）
 
 - 起因：12-01 北京 14:1x–14:2x 钱凯现场。老人端是一台 Windows 笔记本，页面开在微信内置浏览器里。录音时屏上一直是「正在准备麦克风」，「说完了」按钮不出现，开口打断后停在「朗读已停止，看到「正在听您说」后从头回答」；现场说是「网络断了又连上」之后出现，暂停再继续就好。服务器侧录音全部正常：14:11–14:24 收到 21 段。
